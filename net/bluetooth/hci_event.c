@@ -3684,6 +3684,17 @@ static void hci_auth_complete_evt(struct hci_dev *hdev, void *data,
 	if (!conn)
 		goto unlock;
 
+	/* Authentication Complete is only defined for BR/EDR links. An LE
+	 * link in BT_CONFIG has not taken the reference that the BT_CONFIG
+	 * branch below drops, so letting a misbehaving controller report it
+	 * for an LE handle makes conn->refcnt go negative.
+	 */
+	if (conn->type != ACL_LINK) {
+		bt_dev_err_ratelimited(hdev, "Ignoring Authentication Complete for non-ACL handle 0x%4.4x",
+				       __le16_to_cpu(ev->handle));
+		goto unlock;
+	}
+
 	if (!ev->status) {
 		clear_bit(HCI_CONN_AUTH_FAILURE, conn->flags);
 		set_bit(HCI_CONN_AUTH, conn->flags);
