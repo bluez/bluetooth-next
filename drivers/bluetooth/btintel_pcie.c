@@ -4972,13 +4972,13 @@ exit_error:
 	if (pcie_configured)
 		btintel_pcie_probe_cleanup(data);
 
+	pci_clear_master(pdev);
+
 	if (data->pcie_alloc_init)
 		btintel_pcie_free(data);
 
 	destroy_workqueue(data->dump_workqueue);
 	destroy_workqueue(data->workqueue);
-
-	pci_clear_master(pdev);
 
 	pci_set_drvdata(pdev, NULL);
 
@@ -5043,9 +5043,9 @@ static void btintel_pcie_remove(struct pci_dev *pdev)
 	destroy_workqueue(data->dump_workqueue);
 	destroy_workqueue(data->workqueue);
 
-	btintel_pcie_free(data);
-
 	pci_clear_master(pdev);
+
+	btintel_pcie_free(data);
 
 	pci_set_drvdata(pdev, NULL);
 }
