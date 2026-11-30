@@ -74,6 +74,39 @@ static void rfcomm_dev_modem_status(struct rfcomm_dlc *dlc, u8 v24_sig);
 
 /* ---- Device functions ---- */
 
+/* Detach the tty device from the hci_conn device it was reparented under.
+ *
+ * hci_conn_del_sysfs() moves the rfcomm tty children of a connection that
+ * goes away to no parent, under hdev->lock, and rfcomm_reparent_device()
+ * moves the tty under a connection with the same lock held. Any other move,
+ * and the unregistration of the tty device, must be serialized with those:
+ * device_del() reads dev->parent once and later unlinks the device from that
+ * parent's klist, so a concurrent device_move() makes it unlink a node that
+ * is no longer on any list.
+ */
+static void rfcomm_dev_unparent(struct rfcomm_dev *dev)
+{
+	struct device *tty_dev = READ_ONCE(dev->tty_dev);
+	struct hci_dev *hdev;
+
+	if (!tty_dev)
+		return;
+
+	hdev = hci_get_route(&dev->dst, &dev->src, BDADDR_BREDR);
+	if (hdev) {
+		hci_dev_lock(hdev);
+		if (tty_dev->parent)
+			device_move(tty_dev, NULL, DPM_ORDER_DEV_LAST);
+		hci_dev_unlock(hdev);
+		hci_dev_put(hdev);
+	} else if (tty_dev->parent) {
+		/* The adapter the tty was reparented through is down, so its
+		 * connections are gone and nothing else moves the tty.
+		 */
+		device_move(tty_dev, NULL, DPM_ORDER_DEV_LAST);
+	}
+}
+
 static void rfcomm_dev_destruct(struct tty_port *port)
 {
 	struct rfcomm_dev *dev = container_of(port, struct rfcomm_dev, port);
@@ -89,8 +122,10 @@ static void rfcomm_dev_destruct(struct tty_port *port)
 
 	rfcomm_dlc_put(dlc);
 
-	if (dev->tty_dev)
+	if (dev->tty_dev) {
+		rfcomm_dev_unparent(dev);
 		tty_unregister_device(rfcomm_tty_driver, dev->id);
+	}
 
 	mutex_lock(&rfcomm_dev_lock);
 	list_del(&dev->list);
@@ -127,10 +162,8 @@ static bool rfcomm_dev_carrier_raised(struct tty_port *port)
 static void rfcomm_dev_shutdown(struct tty_port *port)
 {
 	struct rfcomm_dev *dev = container_of(port, struct rfcomm_dev, port);
-	struct device *tty_dev = READ_ONCE(dev->tty_dev);
 
-	if (tty_dev && tty_dev->parent)
-		device_move(tty_dev, NULL, DPM_ORDER_DEV_LAST);
+	rfcomm_dev_unparent(dev);
 
 	/* close the dlc */
 	rfcomm_dlc_close(dev->dlc, 0);
