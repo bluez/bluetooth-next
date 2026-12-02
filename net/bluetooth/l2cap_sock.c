@@ -591,6 +591,50 @@ static int l2cap_sock_getsockopt_old(struct socket *sock, int optname,
 	return err;
 }
 
+static int l2cap_sock_conn_event_len(struct sock *sk,
+				     struct bt_le_conn_event_len *len, int *status, bool set)
+{
+	struct l2cap_chan *chan = l2cap_pi(sk)->chan;
+	struct l2cap_conn *conn;
+	bool have_conn;
+	int err = 0;
+
+	l2cap_chan_lock(chan);
+	conn = l2cap_chan_conn(chan);
+	if (!conn) {
+		l2cap_chan_unlock(chan);
+		return -ENOTCONN;
+	}
+	l2cap_conn_get(conn);
+	l2cap_chan_unlock(chan);
+
+	/* Match the device -> connection -> channel -> socket lock order. */
+	hci_dev_lock(conn->hcon->hdev);
+	have_conn = l2cap_chan_lock_conn(chan);
+	lock_sock(sk);
+
+	if (l2cap_chan_conn(chan) != conn || sk->sk_state != BT_CONNECTED ||
+	    !hci_conn_valid(conn->hcon->hdev, conn->hcon) ||
+	    conn->hcon->state != BT_CONNECTED) {
+		err = -ENOTCONN;
+	} else if (conn->hcon->type != LE_LINK) {
+		err = -EOPNOTSUPP;
+	} else if (set) {
+		err = hci_conn_set_le_event_len(conn->hcon, len->min, len->max);
+	} else {
+		len->min = conn->hcon->le_min_ce_len;
+		len->max = conn->hcon->le_max_ce_len;
+		*status = conn->hcon->le_ce_status;
+	}
+
+	release_sock(sk);
+	l2cap_chan_unlock_conn(chan, have_conn);
+	hci_dev_unlock(conn->hcon->hdev);
+	l2cap_conn_put(conn);
+
+	return err;
+}
+
 static int l2cap_sock_getsockopt(struct socket *sock, int level, int optname,
 				 sockopt_t *sopt)
 {
@@ -613,6 +657,21 @@ static int l2cap_sock_getsockopt(struct socket *sock, int level, int optname,
 		return -ENOPROTOOPT;
 
 	len = sopt->optlen;
+	if (optname == BT_LE_CONN_EVENT_LEN) {
+		struct bt_le_conn_event_len_state event_len;
+
+		err = l2cap_sock_conn_event_len(sk, &event_len.request,
+						&event_len.status, false);
+		if (err)
+			return err;
+
+		len = min_t(size_t, len, sizeof(event_len));
+		if (copy_to_iter(&event_len, len, &sopt->iter_out) != len)
+			return -EFAULT;
+
+		sopt->optlen = len;
+		return 0;
+	}
 
 	l2cap_chan_lock(chan);
 	lock_sock(sk);
@@ -958,6 +1017,20 @@ static int l2cap_sock_setsockopt(struct socket *sock, int level, int optname,
 
 	if (level != SOL_BLUETOOTH)
 		return -ENOPROTOOPT;
+
+	if (optname == BT_LE_CONN_EVENT_LEN) {
+		struct bt_le_conn_event_len event_len;
+
+		if (optlen != sizeof(event_len))
+			return -EINVAL;
+
+		err = copy_safe_from_sockptr(&event_len, sizeof(event_len),
+					     optval, optlen);
+		if (err)
+			return err;
+
+		return l2cap_sock_conn_event_len(sk, &event_len, NULL, true);
+	}
 
 	l2cap_chan_lock(chan);
 	lock_sock(sk);

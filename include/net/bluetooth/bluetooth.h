@@ -358,6 +358,19 @@ struct bt_codecs {
 
 #define BT_SCM_PKT_SEQNUM	0x05
 
+#define BT_LE_CONN_EVENT_LEN	23
+/* Connection-wide advisory hints in 0.625 ms units; zero is unspecified. */
+struct bt_le_conn_event_len {
+	__u16 min;
+	__u16 max;
+};
+
+struct bt_le_conn_event_len_state {
+	struct bt_le_conn_event_len request;
+	/* Zero, -EINPROGRESS, or the last completed request's negative errno. */
+	__s32 status;
+};
+
 __printf(1, 2)
 void bt_info(const char *fmt, ...);
 __printf(1, 2)
