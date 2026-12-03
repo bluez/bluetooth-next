@@ -572,8 +572,12 @@ int hci_ethtool_ts_info(unsigned int index, int sk_proto,
 #define HCI_REQ_START	BIT(0)
 #define HCI_REQ_SKB	BIT(1)
 
+typedef bool (*hci_req_match_t)(const struct sk_buff *cmd,
+			       const struct sk_buff *event, u8 *status);
+
 struct hci_ctrl {
 	struct sock *sk;
+	hci_req_match_t req_match;
 	u16 opcode;
 	u8 req_flags;
 	u8 req_event;

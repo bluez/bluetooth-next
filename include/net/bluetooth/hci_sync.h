@@ -37,6 +37,14 @@ struct hci_cmd_sync_work_entry {
 };
 
 struct adv_info;
+struct hci_cp_le_conn_update;
+
+int __hci_cmd_sync_le_match(struct hci_dev *hdev, u16 opcode, u32 plen,
+			    const void *param, u8 event, u32 timeout,
+			    hci_req_match_t match);
+int hci_le_conn_update_cmd_sync(struct hci_dev *hdev,
+				const struct hci_cp_le_conn_update *cp,
+				u32 timeout);
 
 struct sk_buff *hci_cmd_sync_alloc(struct hci_dev *hdev, u16 opcode, u32 plen,
 				   const void *param, struct sock *sk);
