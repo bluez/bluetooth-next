@@ -2036,6 +2036,14 @@ retry:
 		qca_set_speed(hu, QCA_INIT_SPEED);
 	}
 
+	if (soc_type == QCA_WCN7850 && le32_to_cpu(ver.product_id) == 0x20) {
+		if (qcadev)
+			qcadev->btsoc_type = QCA_QCC2072;
+		soc_type = QCA_QCC2072;
+		soc_name = "qcc2072";
+		bt_dev_info(hdev, "Correct BTSOC to %s", soc_name);
+	}
+
 	/* Setup user speed if needed */
 	speed = qca_get_speed(hu, QCA_OPER_SPEED);
 	if (speed) {
