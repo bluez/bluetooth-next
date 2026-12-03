@@ -130,6 +130,7 @@ static const u16 mgmt_commands[] = {
 	MGMT_OP_MESH_SEND,
 	MGMT_OP_MESH_SEND_CANCEL,
 	MGMT_OP_HCI_CMD_SYNC,
+	MGMT_OP_LOAD_CONN_EVENT_LEN,
 };
 
 static const u16 mgmt_events[] = {
@@ -8590,6 +8591,124 @@ static int load_conn_subrate(struct sock *sk, struct hci_dev *hdev, void *data,
 				 NULL, 0);
 }
 
+static int conn_event_len_sync(struct hci_dev *hdev, void *data)
+{
+	struct mgmt_pending_cmd *cmd = data;
+	struct mgmt_cp_load_conn_event_len *param = cmd->param;
+	struct hci_conn *conn = cmd->user_data;
+	struct hci_cp_le_conn_update cp = {};
+	u16 timeout;
+
+	hci_dev_lock(hdev);
+	if (!hci_conn_valid(hdev, conn) || conn->state != BT_CONNECTED) {
+		hci_dev_unlock(hdev);
+		return -ENOTCONN;
+	}
+
+	cp.handle = cpu_to_le16(conn->handle);
+	cp.conn_interval_min = cpu_to_le16(conn->le_conn_interval);
+	cp.conn_interval_max = cp.conn_interval_min;
+	cp.conn_latency = cpu_to_le16(conn->le_conn_latency);
+	cp.supervision_timeout = cpu_to_le16(conn->le_supv_timeout);
+	cp.min_ce_len = param->min_ce_len;
+	cp.max_ce_len = param->max_ce_len;
+	timeout = conn->conn_timeout;
+	hci_dev_unlock(hdev);
+
+	return hci_le_conn_update_cmd_sync(hdev, &cp, timeout);
+}
+
+static void conn_event_len_complete(struct hci_dev *hdev, void *data, int err)
+{
+	struct mgmt_pending_cmd *cmd = data;
+
+	mgmt_cmd_complete(cmd->sk, hdev->id, cmd->opcode, mgmt_status(err),
+			  NULL, 0);
+	hci_conn_put(cmd->user_data);
+	mgmt_pending_free(cmd);
+}
+
+static int load_conn_event_len(struct sock *sk, struct hci_dev *hdev,
+			       void *data, u16 len)
+{
+	struct mgmt_cp_load_conn_event_len *cp = data;
+	struct hci_conn_params *params;
+	struct hci_conn *conn;
+	u8 status = MGMT_STATUS_SUCCESS;
+	bool new_params;
+	u8 type;
+
+	if (!lmp_le_capable(hdev))
+		return mgmt_cmd_status(sk, hdev->id, MGMT_OP_LOAD_CONN_EVENT_LEN,
+				       MGMT_STATUS_NOT_SUPPORTED);
+
+	if (cp->addr.type == BDADDR_LE_PUBLIC)
+		type = ADDR_LE_DEV_PUBLIC;
+	else if (cp->addr.type == BDADDR_LE_RANDOM)
+		type = ADDR_LE_DEV_RANDOM;
+	else
+		goto invalid;
+
+	if (!bacmp(&cp->addr.bdaddr, BDADDR_ANY) ||
+	    le16_to_cpu(cp->min_ce_len) > le16_to_cpu(cp->max_ce_len))
+		goto invalid;
+
+	hci_dev_lock(hdev);
+	new_params = !hci_conn_params_lookup(hdev, &cp->addr.bdaddr, type);
+	params = hci_conn_params_add(hdev, &cp->addr.bdaddr, type);
+	if (!params) {
+		status = MGMT_STATUS_NO_RESOURCES;
+		goto done;
+	}
+
+	conn = hci_conn_hash_lookup_le(hdev, &cp->addr.bdaddr, type);
+	if (conn && conn->state == BT_CONNECTED &&
+	    conn->role == HCI_ROLE_MASTER) {
+		struct mgmt_pending_cmd *cmd;
+		int err;
+
+		cmd = mgmt_pending_new(sk, MGMT_OP_LOAD_CONN_EVENT_LEN, hdev,
+				       data, len);
+		if (!cmd) {
+			status = MGMT_STATUS_NO_RESOURCES;
+			goto rollback;
+		}
+
+		cmd->user_data = hci_conn_get(conn);
+		err = hci_cmd_sync_queue(hdev, conn_event_len_sync, cmd,
+					 conn_event_len_complete);
+		if (err) {
+			hci_conn_put(conn);
+			mgmt_pending_free(cmd);
+			status = mgmt_status(err);
+			goto rollback;
+		}
+
+		conn->le_min_ce_len = cp->min_ce_len;
+		conn->le_max_ce_len = cp->max_ce_len;
+		params->min_ce_len = cp->min_ce_len;
+		params->max_ce_len = cp->max_ce_len;
+		hci_dev_unlock(hdev);
+		return 0;
+	}
+
+	params->min_ce_len = cp->min_ce_len;
+	params->max_ce_len = cp->max_ce_len;
+	goto done;
+
+rollback:
+	if (new_params)
+		hci_conn_params_free(params);
+done:
+	hci_dev_unlock(hdev);
+	return mgmt_cmd_complete(sk, hdev->id, MGMT_OP_LOAD_CONN_EVENT_LEN,
+				 status, NULL, 0);
+
+invalid:
+	return mgmt_cmd_status(sk, hdev->id, MGMT_OP_LOAD_CONN_EVENT_LEN,
+			       MGMT_STATUS_INVALID_PARAMS);
+}
+
 static int set_external_config(struct sock *sk, struct hci_dev *hdev,
 			       void *data, u16 len)
 {
@@ -10058,6 +10177,7 @@ static const struct hci_mgmt_handler mgmt_handlers[] = {
 	{ mgmt_hci_cmd_sync,       MGMT_HCI_CMD_SYNC_SIZE, HCI_MGMT_VAR_LEN },
 	{ load_conn_subrate,       MGMT_LOAD_CONN_SUBRATE_SIZE,
 						HCI_MGMT_VAR_LEN },
+	{ load_conn_event_len,      MGMT_LOAD_CONN_EVENT_LEN_SIZE },
 };
 
 void mgmt_index_added(struct hci_dev *hdev)
