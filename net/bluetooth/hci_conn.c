@@ -536,8 +536,8 @@ static int le_conn_update_sync(struct hci_dev *hdev, void *data)
 	cp.conn_interval_max	= cpu_to_le16(d->max);
 	cp.conn_latency		= cpu_to_le16(d->latency);
 	cp.supervision_timeout	= cpu_to_le16(d->to_multiplier);
-	cp.min_ce_len		= cpu_to_le16(0x0000);
-	cp.max_ce_len		= cpu_to_le16(0x0000);
+	cp.min_ce_len		= cpu_to_le16(conn->le_min_ce_len);
+	cp.max_ce_len		= cpu_to_le16(conn->le_max_ce_len);
 	timeout			= conn->conn_timeout;
 
 	hci_dev_unlock(hdev);
@@ -602,6 +602,108 @@ void hci_le_conn_update(struct hci_conn *conn, u16 min, u16 max, u16 latency,
 		hci_conn_put(conn);
 		kfree(d);
 	}
+}
+
+static int le_conn_event_len_sync(struct hci_dev *hdev, void *data)
+{
+	struct hci_conn *conn = data;
+	struct hci_cp_le_conn_update cp = {};
+	u16 timeout;
+
+	hci_dev_lock(hdev);
+
+	if (!hci_conn_valid(hdev, conn) || conn->state != BT_CONNECTED) {
+		hci_dev_unlock(hdev);
+		return -ENOTCONN;
+	}
+
+	/* Change only the local hints, preserving the live link parameters. */
+	cp.handle = cpu_to_le16(conn->handle);
+	cp.conn_interval_min = cpu_to_le16(conn->le_conn_interval);
+	cp.conn_interval_max = cpu_to_le16(conn->le_conn_interval);
+	cp.conn_latency = cpu_to_le16(conn->le_conn_latency);
+	cp.supervision_timeout = cpu_to_le16(conn->le_supv_timeout);
+	cp.min_ce_len = cpu_to_le16(conn->le_min_ce_len);
+	cp.max_ce_len = cpu_to_le16(conn->le_max_ce_len);
+	timeout = conn->conn_timeout;
+
+	hci_dev_unlock(hdev);
+
+	return __hci_cmd_sync_status_sk(hdev, HCI_OP_LE_CONN_UPDATE,
+				       sizeof(cp), &cp,
+				       HCI_EV_LE_CONN_UPDATE_COMPLETE,
+				       timeout, NULL);
+}
+
+static void le_conn_event_len_complete(struct hci_dev *hdev, void *data,
+				       int err)
+{
+	struct hci_conn *conn = data;
+
+	/* A cancelled entry is completed synchronously from
+	 * hci_cmd_sync_dequeue(), which hci_conn_del() calls with hdev->lock
+	 * already held, so taking it here would self-deadlock. The connection
+	 * is being torn down and nobody can still wait for this request, so
+	 * only drop the reference taken when the request was queued.
+	 */
+	if (err == -ECANCELED)
+		goto done;
+
+	hci_dev_lock(hdev);
+	/* An older completion must not mark a newer queued request ready. */
+	if (!--conn->le_ce_pending)
+		conn->le_ce_status = err > 0 ? -bt_to_errno(err) : err;
+	hci_dev_unlock(hdev);
+
+	if (err)
+		bt_dev_dbg(hdev, "LE connection event length request failed (%d)",
+			   err);
+
+done:
+	hci_conn_put(conn);
+}
+
+/* Device must be locked. The values describe the local request, not airtime. */
+int hci_conn_set_le_event_len(struct hci_conn *conn, u16 min, u16 max)
+{
+	struct hci_dev *hdev = conn->hdev;
+	u16 old_min, old_max;
+	int err;
+
+	if (conn->type != LE_LINK || conn->role != HCI_ROLE_MASTER)
+		return -EOPNOTSUPP;
+
+	if (!hci_conn_valid(hdev, conn) || conn->state != BT_CONNECTED)
+		return -ENOTCONN;
+
+	if (min > max)
+		return -EINVAL;
+
+	old_min = conn->le_min_ce_len;
+	old_max = conn->le_max_ce_len;
+	conn->le_min_ce_len = min;
+	conn->le_max_ce_len = max;
+
+	/* Queued work reads the latest request under the device lock. */
+	if (hci_cmd_sync_lookup_entry(hdev, le_conn_event_len_sync, conn,
+				      le_conn_event_len_complete))
+		return 0;
+
+	hci_conn_get(conn);
+	conn->le_ce_pending++;
+	err = hci_cmd_sync_queue(hdev, le_conn_event_len_sync,
+				 conn,
+				 le_conn_event_len_complete);
+	if (err) {
+		conn->le_min_ce_len = old_min;
+		conn->le_max_ce_len = old_max;
+		conn->le_ce_pending--;
+		hci_conn_put(conn);
+	} else {
+		conn->le_ce_status = -EINPROGRESS;
+	}
+
+	return err;
 }
 
 /* Device _must_ be locked */
