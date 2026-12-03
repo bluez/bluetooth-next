@@ -2975,10 +2975,57 @@ static int btusb_send_frame_intel(struct hci_dev *hdev, struct sk_buff *skb)
 	return -EILSEQ;
 }
 
+static int btusb_rtl_start_asus_bt500(struct hci_dev *hdev)
+{
+	const struct hci_rp_read_local_version *version;
+	struct sk_buff *skb;
+	int err;
+
+	/* The ASUS vendor driver starts with Reset and Read Local Version
+	 * after reboot. Complete these before btrtl's first chip query.
+	 */
+	bt_dev_info(hdev, "ASUS USB-BT500 reset-first startup");
+	err = __hci_reset_sync(hdev);
+	if (err) {
+		bt_dev_err(hdev, "ASUS USB-BT500 startup reset failed (%d)", err);
+		return err > 0 ? -bt_to_errno(err) : err;
+	}
+
+	skb = __hci_cmd_sync(hdev, HCI_OP_READ_LOCAL_VERSION, 0, NULL,
+			     HCI_INIT_TIMEOUT);
+	if (IS_ERR(skb)) {
+		bt_dev_err(hdev, "ASUS USB-BT500 startup version read failed (%ld)",
+			   PTR_ERR(skb));
+		return PTR_ERR(skb);
+	}
+
+	if (skb->len != sizeof(*version)) {
+		bt_dev_err(hdev, "ASUS USB-BT500 invalid startup version response");
+		err = -EPROTO;
+	} else {
+		version = (const void *)skb->data;
+		err = -bt_to_errno(version->status);
+		if (!err)
+			bt_dev_info(hdev, "ASUS USB-BT500 startup version %04x/%04x",
+				    le16_to_cpu(version->hci_rev),
+				    le16_to_cpu(version->lmp_subver));
+	}
+
+	kfree_skb(skb);
+	return err;
+}
+
 static int btusb_setup_realtek(struct hci_dev *hdev)
 {
 	struct btusb_data *data = hci_get_drvdata(hdev);
 	int ret;
+
+	if (le16_to_cpu(data->udev->descriptor.idVendor) == 0x0b05 &&
+	    le16_to_cpu(data->udev->descriptor.idProduct) == 0x190e) {
+		ret = btusb_rtl_start_asus_bt500(hdev);
+		if (ret)
+			return ret;
+	}
 
 	ret = btrtl_setup_realtek(hdev);
 
