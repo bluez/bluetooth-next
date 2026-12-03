@@ -6674,6 +6674,13 @@ static struct adv_info *hci_le_ext_adv_owner(struct hci_dev *hdev, u8 handle)
 	return NULL;
 }
 
+static int hci_le_ext_adv_term_remove_sync(struct hci_dev *hdev, void *data)
+{
+	u8 instance = PTR_UINT(data);
+
+	return hci_remove_advertising_sync(hdev, NULL, instance, true);
+}
+
 static void hci_le_ext_adv_term_evt(struct hci_dev *hdev, void *data,
 				    struct sk_buff *skb)
 {
@@ -6705,10 +6712,22 @@ static void hci_le_ext_adv_term_evt(struct hci_dev *hdev, void *data,
 		if (!adv)
 			goto unlock;
 
-		/* Remove advertising as it has been terminated */
 		instance = adv->instance;
-		hci_free_adv_instance(hdev, adv);
-		mgmt_advertising_removed(NULL, hdev, instance);
+
+		/* The controller goes on with the periodic advertising of a
+		 * set whose advertising has ended. Stopping it and removing
+		 * the set takes commands, so the instance stays until they
+		 * are through.
+		 */
+		if (adv->periodic &&
+		    !hci_cmd_sync_queue(hdev, hci_le_ext_adv_term_remove_sync,
+					UINT_PTR(instance), NULL)) {
+			adv->enabled = false;
+		} else {
+			/* Remove advertising as it has been terminated */
+			hci_free_adv_instance(hdev, adv);
+			mgmt_advertising_removed(NULL, hdev, instance);
+		}
 
 		list_for_each_entry_safe(adv, n, &hdev->adv_instances, list) {
 			if (adv->enabled)
