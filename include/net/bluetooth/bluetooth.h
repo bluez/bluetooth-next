@@ -572,6 +572,20 @@ int hci_ethtool_ts_info(unsigned int index, int sk_proto,
 #define HCI_REQ_START	BIT(0)
 #define HCI_REQ_SKB	BIT(1)
 
+/**
+ * typedef hci_req_match_t - match an LE event against a pending sync command
+ * @cmd: pending command, starting at its HCI command header
+ * @event: LE Meta event, starting at the LE subevent payload
+ * @status: completion status, set only on a match
+ *
+ * Called from hci_le_meta_evt() with hdev->lock held; must not sleep.
+ * The caller arming the request holds hdev->req_lock.
+ *
+ * Return: true if @event completes @cmd and @status was set, else false.
+ */
+typedef bool (*hci_req_match_t)(const struct sk_buff *cmd,
+			       const struct sk_buff *event, u8 *status);
+
 struct hci_ctrl {
 	struct sock *sk;
 	u16 opcode;

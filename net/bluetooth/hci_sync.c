@@ -20,6 +20,18 @@
 #include "aosp.h"
 #include "leds.h"
 
+static void hci_cmd_sync_clear_req_skb(struct hci_dev *hdev)
+{
+	if (hdev->req_skb) {
+		struct sock *sk = hci_skb_sk(hdev->req_skb);
+
+		if (sk)
+			sock_put(sk);
+	}
+	kfree_skb(hdev->req_skb);
+	hdev->req_skb = NULL;
+}
+
 static void hci_cmd_sync_complete(struct hci_dev *hdev, u8 result, u16 opcode,
 				  struct sk_buff *skb)
 {
@@ -36,14 +48,7 @@ static void hci_cmd_sync_complete(struct hci_dev *hdev, u8 result, u16 opcode,
 	 * response skb doesn't carry it.
 	 */
 	hci_dev_lock(hdev);
-	if (hdev->req_skb) {
-		struct sock *sk = hci_skb_sk(hdev->req_skb);
-
-		if (sk)
-			sock_put(sk);
-	}
-	kfree_skb(hdev->req_skb);
-	hdev->req_skb = NULL;
+	hci_cmd_sync_clear_req_skb(hdev);
 	hci_dev_unlock(hdev);
 
 	if (skb)
@@ -156,10 +161,49 @@ static void hci_request_init(struct hci_request *req, struct hci_dev *hdev)
 	req->err = 0;
 }
 
+static void hci_req_match_set(struct hci_dev *hdev, hci_req_match_t match)
+{
+	hci_dev_lock(hdev);
+	hdev->req_match = match;
+	hci_dev_unlock(hdev);
+}
+
+struct hci_req_match_cleanup {
+	struct work_struct work;
+	struct hci_dev *hdev;
+};
+
+static void hci_cmd_sync_match_abort_work(struct work_struct *work)
+{
+	struct hci_req_match_cleanup *cleanup =
+		container_of(work, struct hci_req_match_cleanup, work);
+	struct hci_dev *hdev = cleanup->hdev;
+
+	hci_dev_lock(hdev);
+	hci_dev_clear_flag(hdev, HCI_CMD_PENDING);
+	hci_cmd_sync_clear_req_skb(hdev);
+	if (READ_ONCE(hdev->req_status) == HCI_REQ_PEND)
+		WRITE_ONCE(hdev->req_status, 0);
+	hdev->req_match = NULL;
+	hci_dev_unlock(hdev);
+}
+
+/* Serialize cleanup with command sending and event readers of req_skb. */
+static void hci_cmd_sync_match_abort(struct hci_dev *hdev)
+{
+	struct hci_req_match_cleanup cleanup = { .hdev = hdev };
+
+	INIT_WORK_ONSTACK(&cleanup.work, hci_cmd_sync_match_abort_work);
+	queue_work(hdev->workqueue, &cleanup.work);
+	flush_work(&cleanup.work);
+	destroy_work_on_stack(&cleanup.work);
+}
+
 /* This function requires the caller holds hdev->req_lock. */
-struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
-				  const void *param, u8 event, u32 timeout,
-				  struct sock *sk)
+static struct sk_buff *hci_cmd_sync_match(struct hci_dev *hdev, u16 opcode,
+					  u32 plen, const void *param,
+					  u8 event, u32 timeout, struct sock *sk,
+					  hci_req_match_t match)
 {
 	struct hci_request req;
 	struct sk_buff *skb;
@@ -170,19 +214,31 @@ struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
 	hci_request_init(&req, hdev);
 
 	hci_cmd_sync_add(&req, opcode, plen, param, event, sk);
+	if (match) {
+		if (req.err)
+			return ERR_PTR(req.err);
+		hci_req_match_set(hdev, match);
+	}
 
 	WRITE_ONCE(hdev->req_status, HCI_REQ_PEND);
 
 	err = hci_req_sync_run(&req);
-	if (err < 0)
+	if (err < 0 && !match)
 		return ERR_PTR(err);
 
-	err = wait_event_interruptible_timeout(hdev->req_wait_q,
-					       READ_ONCE(hdev->req_status) != HCI_REQ_PEND,
-					       timeout);
-
-	if (err == -ERESTARTSYS)
-		return ERR_PTR(-EINTR);
+	if (!err)
+		err = wait_event_interruptible_timeout(hdev->req_wait_q,
+						       READ_ONCE(hdev->req_status) != HCI_REQ_PEND,
+						       timeout);
+	if (match)
+		hci_cmd_sync_match_abort(hdev);
+	if (err == -ERESTARTSYS) {
+		if (!match)
+			return ERR_PTR(-EINTR);
+		err = -EINTR;
+	}
+	if (err < 0)
+		goto done;
 
 	switch (READ_ONCE(hdev->req_status)) {
 	case HCI_REQ_DONE:
@@ -198,6 +254,7 @@ struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
 		break;
 	}
 
+done:
 	WRITE_ONCE(hdev->req_status, 0);
 	hdev->req_result = 0;
 	skb = hdev->req_rsp;
@@ -218,7 +275,61 @@ struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
 
 	return skb;
 }
+
+struct sk_buff *__hci_cmd_sync_sk(struct hci_dev *hdev, u16 opcode, u32 plen,
+				  const void *param, u8 event, u32 timeout,
+				  struct sock *sk)
+{
+	return hci_cmd_sync_match(hdev, opcode, plen, param, event, timeout, sk,
+				  NULL);
+}
 EXPORT_SYMBOL(__hci_cmd_sync_sk);
+
+/* Caller must hold hdev->req_lock. */
+static int __hci_cmd_sync_le_match(struct hci_dev *hdev, u16 opcode, u32 plen,
+				   const void *param, u8 event, u32 timeout,
+				   hci_req_match_t match)
+{
+	struct sk_buff *skb;
+
+	if (match && hci_opcode_ogf(opcode) != 0x08)
+		return -EINVAL;
+
+	skb = hci_cmd_sync_match(hdev, opcode, plen, param, event, timeout, NULL,
+				 match);
+	if (IS_ERR(skb))
+		return PTR_ERR(skb) == -ENODATA ? 0 : PTR_ERR(skb);
+
+	kfree_skb(skb);
+	return 0;
+}
+
+static bool le_conn_update_match(const struct sk_buff *cmd,
+				 const struct sk_buff *event, u8 *status)
+{
+	struct hci_ev_le_conn_update_complete ev_buf;
+	struct hci_cp_le_conn_update cp_buf;
+	const struct hci_ev_le_conn_update_complete *ev;
+	const struct hci_cp_le_conn_update *cp;
+
+	cp = skb_header_pointer(cmd, HCI_COMMAND_HDR_SIZE, sizeof(cp_buf),
+				&cp_buf);
+	ev = skb_header_pointer(event, 0, sizeof(ev_buf), &ev_buf);
+	if (!cp || !ev || cp->handle != ev->handle)
+		return false;
+
+	*status = ev->status;
+	return true;
+}
+
+int hci_le_conn_update_wait_sync(struct hci_dev *hdev,
+				 const struct hci_cp_le_conn_update *cp,
+				 u32 timeout)
+{
+	return __hci_cmd_sync_le_match(hdev, HCI_OP_LE_CONN_UPDATE, sizeof(*cp),
+				       cp, HCI_EV_LE_CONN_UPDATE_COMPLETE,
+				       timeout, le_conn_update_match);
+}
 
 /* This function requires the caller holds hdev->req_lock. */
 struct sk_buff *__hci_cmd_sync(struct hci_dev *hdev, u16 opcode, u32 plen,

@@ -546,6 +546,8 @@ struct hci_dev {
 	__u32			req_status;
 	__u32			req_result;
 	struct sk_buff		*req_skb;
+	/* Protected by hdev->lock; the sync request owner holds req_lock. */
+	hci_req_match_t		req_match;
 	struct sk_buff		*req_rsp;
 
 	void			*smp_data;

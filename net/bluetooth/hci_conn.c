@@ -542,10 +542,7 @@ static int le_conn_update_sync(struct hci_dev *hdev, void *data)
 
 	hci_dev_unlock(hdev);
 
-	err = __hci_cmd_sync_status_sk(hdev, HCI_OP_LE_CONN_UPDATE,
-				       sizeof(cp), &cp,
-				       HCI_EV_LE_CONN_UPDATE_COMPLETE,
-				       timeout, NULL);
+	err = hci_le_conn_update_wait_sync(hdev, &cp, timeout);
 	if (err)
 		return err;
 
