@@ -7640,8 +7640,8 @@ static void hci_le_remote_conn_param_req_evt(struct hci_dev *hdev, void *data,
 	cp.interval_max = ev->interval_max;
 	cp.latency = ev->latency;
 	cp.timeout = ev->timeout;
-	cp.min_ce_len = 0;
-	cp.max_ce_len = 0;
+	cp.min_ce_len = cpu_to_le16(hcon->le_min_ce_len);
+	cp.max_ce_len = cpu_to_le16(hcon->le_max_ce_len);
 
 	hci_send_cmd(hdev, HCI_OP_LE_CONN_PARAM_REQ_REPLY, sizeof(cp), &cp);
 
@@ -8494,11 +8494,29 @@ static void hci_le_meta_evt(struct hci_dev *hdev, void *data,
 	   (hci_opcode_ogf(hci_skb_opcode(hdev->req_skb)) == 0x08 ||
 	    hci_skb_opcode(hdev->req_skb) == HCI_OP_NOP) &&
 	    hci_skb_event(hdev->req_skb) == ev->subevent) {
+		if (hci_skb_opcode(hdev->req_skb) == HCI_OP_LE_CONN_UPDATE) {
+			struct hci_cp_le_conn_update *cp;
+			struct hci_ev_le_conn_update_complete *complete;
+
+			if (hdev->req_skb->len < HCI_COMMAND_HDR_SIZE +
+							 sizeof(*cp) ||
+			    skb->len < sizeof(*complete))
+				goto dispatch;
+
+			cp = (void *)(hdev->req_skb->data + HCI_COMMAND_HDR_SIZE);
+			complete = (void *)skb->data;
+			if (cp->handle != complete->handle)
+				goto dispatch;
+
+			*status = complete->status;
+		}
+
 		*opcode = hci_skb_opcode(hdev->req_skb);
-		hci_req_cmd_complete(hdev, *opcode, 0x00, req_complete,
+		hci_req_cmd_complete(hdev, *opcode, *status, req_complete,
 				     req_complete_skb);
 	}
 
+dispatch:
 	subev = &hci_le_ev_table[ev->subevent];
 	if (!subev->func)
 		return;

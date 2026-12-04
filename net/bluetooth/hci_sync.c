@@ -8188,14 +8188,23 @@ int hci_le_conn_update_sync(struct hci_dev *hdev, struct hci_conn *conn,
 {
 	struct hci_cp_le_conn_update cp;
 
+	hci_dev_lock(hdev);
+
+	if (!hci_conn_valid(hdev, conn) || conn->state != BT_CONNECTED) {
+		hci_dev_unlock(hdev);
+		return -ENOTCONN;
+	}
+
 	memset(&cp, 0, sizeof(cp));
 	cp.handle		= cpu_to_le16(conn->handle);
 	cp.conn_interval_min	= cpu_to_le16(params->conn_min_interval);
 	cp.conn_interval_max	= cpu_to_le16(params->conn_max_interval);
 	cp.conn_latency		= cpu_to_le16(params->conn_latency);
 	cp.supervision_timeout	= cpu_to_le16(params->supervision_timeout);
-	cp.min_ce_len		= cpu_to_le16(0x0000);
-	cp.max_ce_len		= cpu_to_le16(0x0000);
+	cp.min_ce_len		= cpu_to_le16(conn->le_min_ce_len);
+	cp.max_ce_len		= cpu_to_le16(conn->le_max_ce_len);
+
+	hci_dev_unlock(hdev);
 
 	return __hci_cmd_sync_status(hdev, HCI_OP_LE_CONN_UPDATE,
 				     sizeof(cp), &cp, HCI_CMD_TIMEOUT);
