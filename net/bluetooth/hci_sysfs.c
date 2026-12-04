@@ -123,10 +123,63 @@ static struct attribute *bt_host_attrs[] = {
 };
 ATTRIBUTE_GROUPS(bt_host);
 
+/* Upper bound for the wait in bt_host_prepare(). A setup normally ends
+ * within a few seconds.
+ */
+#define BT_HOST_PREPARE_TIMEOUT_MS	10000
+
+static void bt_host_pm_barrier(struct work_struct *work)
+{
+	struct hci_dev *hdev = container_of(work, struct hci_dev, pm_barrier);
+
+	complete(&hdev->pm_barrier_done);
+}
+
+static int bt_host_prepare(struct device *dev)
+{
+	struct hci_dev *hdev = to_hci_dev(dev);
+	unsigned long timeout = msecs_to_jiffies(BT_HOST_PREPARE_TIMEOUT_MS);
+
+	/* The driver setup (e.g. a firmware download) runs from
+	 * hdev->req_workqueue before the device is up, so hci_suspend_dev()
+	 * does not wait for it and the driver aborts it when it suspends.
+	 * A device that is up has no setup in flight.
+	 */
+	if (test_bit(HCI_UP, &hdev->flags))
+		return 0;
+
+	/* User space is frozen and probing is blocked here, so wait for
+	 * the work queued so far. The workqueue is ordered, so the barrier
+	 * runs after it. A barrier left from an earlier timed out wait is
+	 * retired first, so that it cannot end this wait.
+	 *
+	 * The wait is bounded: kernel threads may be frozen already and a
+	 * setup can depend on them (e.g. a firmware read from a file system
+	 * that completes reads on a freezable workqueue), or a controller
+	 * may not respond. Then go on as without the wait.
+	 */
+	cancel_work_sync(&hdev->pm_barrier);
+	reinit_completion(&hdev->pm_barrier_done);
+	queue_work(hdev->req_workqueue, &hdev->pm_barrier);
+
+	if (!wait_for_completion_timeout(&hdev->pm_barrier_done, timeout)) {
+		cancel_work(&hdev->pm_barrier);
+		bt_dev_warn(hdev, "setup still running after %u ms, suspending anyway",
+			    BT_HOST_PREPARE_TIMEOUT_MS);
+	}
+
+	return 0;
+}
+
+static const struct dev_pm_ops bt_host_pm_ops = {
+	.prepare = pm_sleep_ptr(bt_host_prepare),
+};
+
 static const struct device_type bt_host = {
 	.name    = "host",
 	.release = bt_host_release,
 	.groups = bt_host_groups,
+	.pm = pm_sleep_ptr(&bt_host_pm_ops),
 };
 
 void hci_init_sysfs(struct hci_dev *hdev)
@@ -135,6 +188,9 @@ void hci_init_sysfs(struct hci_dev *hdev)
 
 	dev->type = &bt_host;
 	dev->class = &bt_class;
+
+	INIT_WORK(&hdev->pm_barrier, bt_host_pm_barrier);
+	init_completion(&hdev->pm_barrier_done);
 
 	__module_get(THIS_MODULE);
 	device_initialize(dev);
