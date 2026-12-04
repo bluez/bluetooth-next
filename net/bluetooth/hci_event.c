@@ -7640,8 +7640,8 @@ static void hci_le_remote_conn_param_req_evt(struct hci_dev *hdev, void *data,
 	cp.interval_max = ev->interval_max;
 	cp.latency = ev->latency;
 	cp.timeout = ev->timeout;
-	cp.min_ce_len = 0;
-	cp.max_ce_len = 0;
+	cp.min_ce_len = hcon->le_min_ce_len;
+	cp.max_ce_len = hcon->le_max_ce_len;
 
 	hci_send_cmd(hdev, HCI_OP_LE_CONN_PARAM_REQ_REPLY, sizeof(cp), &cp);
 
@@ -8486,17 +8486,30 @@ static void hci_le_meta_evt(struct hci_dev *hdev, void *data,
 {
 	struct hci_ev_le_meta *ev = data;
 	const struct hci_le_ev *subev;
+	struct sk_buff *cmd;
+	hci_req_match_t match;
+	u8 result = 0;
 
 	bt_dev_dbg(hdev, "subevent 0x%2.2x", ev->subevent);
 
-	/* Only match event if command OGF is for LE */
-	if (hdev->req_skb &&
-	   (hci_opcode_ogf(hci_skb_opcode(hdev->req_skb)) == 0x08 ||
-	    hci_skb_opcode(hdev->req_skb) == HCI_OP_NOP) &&
-	    hci_skb_event(hdev->req_skb) == ev->subevent) {
-		*opcode = hci_skb_opcode(hdev->req_skb);
-		hci_req_cmd_complete(hdev, *opcode, 0x00, req_complete,
-				     req_complete_skb);
+	/* Avoid taking hdev->lock for reports with no pending command. */
+	if (READ_ONCE(hdev->req_skb)) {
+		hci_dev_lock(hdev);
+		cmd = hdev->req_skb;
+		if (cmd && (hci_opcode_ogf(hci_skb_opcode(cmd)) == 0x08 ||
+			    hci_skb_opcode(cmd) == HCI_OP_NOP) &&
+		    hci_skb_event(cmd) == ev->subevent) {
+			match = hdev->req_match;
+			if (!match ||
+			    (READ_ONCE(hdev->req_status) == HCI_REQ_PEND &&
+			     match(cmd, skb, &result))) {
+				*opcode = hci_skb_opcode(cmd);
+				*status = result;
+				hci_req_cmd_complete(hdev, *opcode, result, req_complete,
+						     req_complete_skb);
+			}
+		}
+		hci_dev_unlock(hdev);
 	}
 
 	subev = &hci_le_ev_table[ev->subevent];

@@ -536,16 +536,13 @@ static int le_conn_update_sync(struct hci_dev *hdev, void *data)
 	cp.conn_interval_max	= cpu_to_le16(d->max);
 	cp.conn_latency		= cpu_to_le16(d->latency);
 	cp.supervision_timeout	= cpu_to_le16(d->to_multiplier);
-	cp.min_ce_len		= cpu_to_le16(0x0000);
-	cp.max_ce_len		= cpu_to_le16(0x0000);
+	cp.min_ce_len		= conn->le_min_ce_len;
+	cp.max_ce_len		= conn->le_max_ce_len;
 	timeout			= conn->conn_timeout;
 
 	hci_dev_unlock(hdev);
 
-	err = __hci_cmd_sync_status_sk(hdev, HCI_OP_LE_CONN_UPDATE,
-				       sizeof(cp), &cp,
-				       HCI_EV_LE_CONN_UPDATE_COMPLETE,
-				       timeout, NULL);
+	err = hci_le_conn_update_wait_sync(hdev, &cp, timeout);
 	if (err)
 		return err;
 

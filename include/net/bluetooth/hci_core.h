@@ -546,6 +546,8 @@ struct hci_dev {
 	__u32			req_status;
 	__u32			req_result;
 	struct sk_buff		*req_skb;
+	/* Protected by hdev->lock; the sync request owner holds req_lock. */
+	hci_req_match_t		req_match;
 	struct sk_buff		*req_rsp;
 
 	void			*smp_data;
@@ -784,6 +786,8 @@ struct hci_conn {
 	__u16		le_conn_min_interval;
 	__u16		le_conn_max_interval;
 	__u16		le_conn_interval;
+	__le16		le_min_ce_len;
+	__le16		le_max_ce_len;
 	__u16		le_conn_latency;
 	__u16		le_supv_timeout;
 	__u16		le_rate_interval;
@@ -883,6 +887,8 @@ struct hci_conn_params {
 	u16 conn_max_interval;
 	u16 conn_latency;
 	u16 supervision_timeout;
+	__le16 min_ce_len;
+	__le16 max_ce_len;
 
 	u16 rate_min_interval;
 	u16 rate_max_interval;
