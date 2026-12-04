@@ -7644,7 +7644,8 @@ static int hci_le_directed_advertising_sync(struct hci_dev *hdev,
 }
 
 static void set_ext_conn_params(struct hci_conn *conn,
-				struct hci_cp_le_ext_conn_param *p)
+				struct hci_cp_le_ext_conn_param *p,
+				__le16 min_ce_len, __le16 max_ce_len)
 {
 	struct hci_dev *hdev = conn->hdev;
 
@@ -7656,12 +7657,13 @@ static void set_ext_conn_params(struct hci_conn *conn,
 	p->conn_interval_max = cpu_to_le16(conn->le_conn_max_interval);
 	p->conn_latency = cpu_to_le16(conn->le_conn_latency);
 	p->supervision_timeout = cpu_to_le16(conn->le_supv_timeout);
-	p->min_ce_len = cpu_to_le16(0x0000);
-	p->max_ce_len = cpu_to_le16(0x0000);
+	p->min_ce_len = min_ce_len;
+	p->max_ce_len = max_ce_len;
 }
 
 static int hci_le_ext_create_conn_sync(struct hci_dev *hdev,
-				       struct hci_conn *conn, u8 own_addr_type)
+				       struct hci_conn *conn, u8 own_addr_type,
+				       __le16 min_ce_len, __le16 max_ce_len)
 {
 	struct hci_cp_le_ext_create_conn *cp;
 	struct hci_cp_le_ext_conn_param *p;
@@ -7682,7 +7684,7 @@ static int hci_le_ext_create_conn_sync(struct hci_dev *hdev,
 	if (scan_1m(hdev) && (conn->le_adv_phy == HCI_ADV_PHY_1M ||
 			      conn->le_adv_sec_phy == HCI_ADV_PHY_1M)) {
 		cp->phys |= LE_SCAN_PHY_1M;
-		set_ext_conn_params(conn, p);
+		set_ext_conn_params(conn, p, min_ce_len, max_ce_len);
 
 		p++;
 		plen += sizeof(*p);
@@ -7691,7 +7693,7 @@ static int hci_le_ext_create_conn_sync(struct hci_dev *hdev,
 	if (scan_2m(hdev) && (conn->le_adv_phy == HCI_ADV_PHY_2M ||
 			      conn->le_adv_sec_phy == HCI_ADV_PHY_2M)) {
 		cp->phys |= LE_SCAN_PHY_2M;
-		set_ext_conn_params(conn, p);
+		set_ext_conn_params(conn, p, min_ce_len, max_ce_len);
 
 		p++;
 		plen += sizeof(*p);
@@ -7700,7 +7702,7 @@ static int hci_le_ext_create_conn_sync(struct hci_dev *hdev,
 	if (scan_coded(hdev) && (conn->le_adv_phy == HCI_ADV_PHY_CODED ||
 				 conn->le_adv_sec_phy == HCI_ADV_PHY_CODED)) {
 		cp->phys |= LE_SCAN_PHY_CODED;
-		set_ext_conn_params(conn, p);
+		set_ext_conn_params(conn, p, min_ce_len, max_ce_len);
 
 		plen += sizeof(*p);
 	}
@@ -7715,6 +7717,8 @@ static int hci_le_create_conn_sync(struct hci_dev *hdev, void *data)
 {
 	struct hci_cp_le_create_conn cp;
 	struct hci_conn_params *params;
+	struct smp_irk *irk;
+	__le16 min_ce_len, max_ce_len;
 	u8 own_addr_type;
 	int err;
 	struct hci_conn *conn = data;
@@ -7754,18 +7758,31 @@ static int hci_le_create_conn_sync(struct hci_dev *hdev, void *data)
 
 	hci_dev_lock(hdev);
 
-	params = hci_conn_params_lookup(hdev, &conn->dst, conn->dst_type);
+	/* Parameters are keyed by identity, not the RPA used to connect. */
+	irk = hci_get_irk(hdev, &conn->dst, conn->dst_type);
+	if (irk)
+		params = hci_conn_params_lookup(hdev, &irk->bdaddr,
+						irk->addr_type);
+	else
+		params = hci_conn_params_lookup(hdev, &conn->dst, conn->dst_type);
 	if (params) {
 		conn->le_conn_min_interval = params->conn_min_interval;
 		conn->le_conn_max_interval = params->conn_max_interval;
 		conn->le_conn_latency = params->conn_latency;
 		conn->le_supv_timeout = params->supervision_timeout;
+		conn->le_min_ce_len = params->min_ce_len;
+		conn->le_max_ce_len = params->max_ce_len;
 	} else {
 		conn->le_conn_min_interval = hdev->le_conn_min_interval;
 		conn->le_conn_max_interval = hdev->le_conn_max_interval;
 		conn->le_conn_latency = hdev->le_conn_latency;
 		conn->le_supv_timeout = hdev->le_supv_timeout;
+		conn->le_min_ce_len = 0;
+		conn->le_max_ce_len = 0;
 	}
+
+	min_ce_len = conn->le_min_ce_len;
+	max_ce_len = conn->le_max_ce_len;
 
 	hci_dev_unlock(hdev);
 
@@ -7795,7 +7812,8 @@ static int hci_le_create_conn_sync(struct hci_dev *hdev, void *data)
 
 	/* Send command LE Extended Create Connection if supported */
 	if (use_ext_conn(hdev)) {
-		err = hci_le_ext_create_conn_sync(hdev, conn, own_addr_type);
+		err = hci_le_ext_create_conn_sync(hdev, conn, own_addr_type,
+						  min_ce_len, max_ce_len);
 		goto done;
 	}
 
@@ -7811,8 +7829,8 @@ static int hci_le_create_conn_sync(struct hci_dev *hdev, void *data)
 	cp.conn_interval_max = cpu_to_le16(conn->le_conn_max_interval);
 	cp.conn_latency = cpu_to_le16(conn->le_conn_latency);
 	cp.supervision_timeout = cpu_to_le16(conn->le_supv_timeout);
-	cp.min_ce_len = cpu_to_le16(0x0000);
-	cp.max_ce_len = cpu_to_le16(0x0000);
+	cp.min_ce_len = min_ce_len;
+	cp.max_ce_len = max_ce_len;
 
 	/* BLUETOOTH CORE SPECIFICATION Version 5.3 | Vol 4, Part E page 2261:
 	 *
@@ -8299,14 +8317,21 @@ int hci_le_conn_update_sync(struct hci_dev *hdev, struct hci_conn *conn,
 {
 	struct hci_cp_le_conn_update cp;
 
+	hci_dev_lock(hdev);
+	if (!hci_conn_valid(hdev, conn) || conn->state != BT_CONNECTED) {
+		hci_dev_unlock(hdev);
+		return -ENOTCONN;
+	}
+
 	memset(&cp, 0, sizeof(cp));
 	cp.handle		= cpu_to_le16(conn->handle);
 	cp.conn_interval_min	= cpu_to_le16(params->conn_min_interval);
 	cp.conn_interval_max	= cpu_to_le16(params->conn_max_interval);
 	cp.conn_latency		= cpu_to_le16(params->conn_latency);
 	cp.supervision_timeout	= cpu_to_le16(params->supervision_timeout);
-	cp.min_ce_len		= cpu_to_le16(0x0000);
-	cp.max_ce_len		= cpu_to_le16(0x0000);
+	cp.min_ce_len		= conn->le_min_ce_len;
+	cp.max_ce_len		= conn->le_max_ce_len;
+	hci_dev_unlock(hdev);
 
 	return __hci_cmd_sync_status(hdev, HCI_OP_LE_CONN_UPDATE,
 				     sizeof(cp), &cp, HCI_CMD_TIMEOUT);
