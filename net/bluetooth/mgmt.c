@@ -8594,7 +8594,8 @@ static int set_external_config(struct sock *sk, struct hci_dev *hdev,
 			       void *data, u16 len)
 {
 	struct mgmt_cp_set_external_config *cp = data;
-	bool changed;
+	bool discov_disabled = false;
+	bool changed, configured;
 	int err;
 
 	bt_dev_dbg(hdev, "sock %p", sk);
@@ -8612,6 +8613,19 @@ static int set_external_config(struct sock *sk, struct hci_dev *hdev,
 				       MGMT_STATUS_NOT_SUPPORTED);
 
 	hci_dev_lock(hdev);
+	changed = cp->config != hci_dev_test_flag(hdev, HCI_EXT_CONFIGURED);
+	configured = cp->config &&
+		(!(hci_test_quirk(hdev, HCI_QUIRK_INVALID_BDADDR) ||
+		   hci_test_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY)) ||
+		 !!bacmp(&hdev->public_addr, BDADDR_ANY));
+	/* Drain the work only if this request may remove the index. */
+	if (changed && hci_dev_test_flag(hdev, HCI_UNCONFIGURED) == configured &&
+	    hci_dev_test_flag(hdev, HCI_MGMT)) {
+		hci_dev_unlock(hdev);
+		disable_delayed_work_sync(&hdev->discov_off);
+		discov_disabled = true;
+		hci_dev_lock(hdev);
+	}
 
 	if (cp->config)
 		changed = !hci_dev_test_and_set_flag(hdev, HCI_EXT_CONFIGURED);
@@ -8642,6 +8656,8 @@ static int set_external_config(struct sock *sk, struct hci_dev *hdev,
 	}
 
 unlock:
+	if (discov_disabled)
+		enable_delayed_work(&hdev->discov_off);
 	hci_dev_unlock(hdev);
 	return err;
 }
@@ -8650,7 +8666,8 @@ static int set_public_address(struct sock *sk, struct hci_dev *hdev,
 			      void *data, u16 len)
 {
 	struct mgmt_cp_set_public_address *cp = data;
-	bool changed;
+	bool discov_disabled = false;
+	bool changed, configured;
 	int err;
 
 	bt_dev_dbg(hdev, "sock %p", sk);
@@ -8668,6 +8685,16 @@ static int set_public_address(struct sock *sk, struct hci_dev *hdev,
 				       MGMT_STATUS_NOT_SUPPORTED);
 
 	hci_dev_lock(hdev);
+	changed = !!bacmp(&hdev->public_addr, &cp->bdaddr);
+	configured = !hci_test_quirk(hdev, HCI_QUIRK_EXTERNAL_CONFIG) ||
+		hci_dev_test_flag(hdev, HCI_EXT_CONFIGURED);
+	/* Drain the work only if this request may remove the index. */
+	if (changed && configured && hci_dev_test_flag(hdev, HCI_MGMT)) {
+		hci_dev_unlock(hdev);
+		disable_delayed_work_sync(&hdev->discov_off);
+		discov_disabled = true;
+		hci_dev_lock(hdev);
+	}
 
 	changed = !!bacmp(&hdev->public_addr, &cp->bdaddr);
 	bacpy(&hdev->public_addr, &cp->bdaddr);
@@ -8694,6 +8721,8 @@ static int set_public_address(struct sock *sk, struct hci_dev *hdev,
 	}
 
 unlock:
+	if (discov_disabled)
+		enable_delayed_work(&hdev->discov_off);
 	hci_dev_unlock(hdev);
 	return err;
 }
@@ -10111,7 +10140,6 @@ void mgmt_index_removed(struct hci_dev *hdev)
 	/* Cancel any remaining timed work */
 	if (!hci_dev_test_flag(hdev, HCI_MGMT))
 		return;
-	cancel_delayed_work_sync(&hdev->discov_off);
 	cancel_delayed_work_sync(&hdev->service_cache);
 	cancel_delayed_work_sync(&hdev->rpa_expired);
 

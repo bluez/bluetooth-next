@@ -2880,6 +2880,9 @@ void hci_unregister_dev(struct hci_dev *hdev)
 	if (!test_bit(HCI_INIT, &hdev->flags) &&
 	    !hci_dev_test_flag(hdev, HCI_SETUP) &&
 	    !hci_dev_test_flag(hdev, HCI_CONFIG)) {
+		if (hci_dev_test_flag(hdev, HCI_MGMT))
+			disable_delayed_work_sync(&hdev->discov_off);
+
 		hci_dev_lock(hdev);
 		mgmt_index_removed(hdev);
 		hci_dev_unlock(hdev);
