@@ -89,8 +89,16 @@ static void rfcomm_dev_destruct(struct tty_port *port)
 
 	rfcomm_dlc_put(dlc);
 
-	if (dev->tty_dev)
+	if (dev->tty_dev) {
+		/* hci_conn_del_sysfs() moves the tty out of its connection when
+		 * the link goes down: detach it serialized with that first.
+		 * With the last port reference gone and the DLC detached above,
+		 * rfcomm_dev_shutdown() and rfcomm_reparent_device() can no
+		 * longer move it.
+		 */
+		hci_conn_detach_child(dev->tty_dev);
 		tty_unregister_device(rfcomm_tty_driver, dev->id);
+	}
 
 	mutex_lock(&rfcomm_dev_lock);
 	list_del(&dev->list);
