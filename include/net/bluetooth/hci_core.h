@@ -244,6 +244,7 @@ struct adv_info {
 	bool	pending;
 	bool	periodic;
 	bool	periodic_enabled;
+	bool	expired;
 	__u8	mesh;
 	__u8	instance;
 	__u8	handle;

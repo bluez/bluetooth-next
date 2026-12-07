@@ -1759,8 +1759,11 @@ int hci_enable_ext_advertising_sync(struct hci_dev *hdev, u8 instance)
 			hci_dev_unlock(hdev);
 			return -EINVAL;
 		}
-		/* If already enabled there is nothing to do */
-		if (adv->enabled) {
+		/* If already enabled there is nothing to do, and an instance
+		 * whose advertising has timed out stays as it is until it is
+		 * added again.
+		 */
+		if (adv->enabled || adv->expired) {
 			hci_dev_unlock(hdev);
 			return 0;
 		}
@@ -2063,6 +2066,7 @@ int hci_start_per_adv_sync(struct hci_dev *hdev, u8 instance, u8 sid,
 
 			/* Turn it into periodic advertising */
 			adv->periodic = true;
+			adv->expired = false;
 			adv->per_adv_data_len = data_len;
 			if (data)
 				memcpy(adv->per_adv_data, data, data_len);

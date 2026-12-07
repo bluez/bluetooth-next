@@ -9655,6 +9655,7 @@ static int add_ext_adv_data_sync(struct hci_dev *hdev, void *data)
 	struct mgmt_pending_cmd *cmd = data;
 	struct mgmt_cp_add_ext_adv_data *cp = cmd->param;
 	u8 instance = PTR_UINT(cmd->user_data);
+	struct adv_info *adv;
 	int err;
 
 	if (ext_adv_capable(hdev)) {
@@ -9665,6 +9666,15 @@ static int add_ext_adv_data_sync(struct hci_dev *hdev, void *data)
 		err = hci_update_scan_rsp_data_sync(hdev, cp->instance);
 		if (err)
 			return err;
+
+		/* The command also advertises again an instance whose
+		 * advertising has timed out.
+		 */
+		hci_dev_lock(hdev);
+		adv = hci_find_adv_instance(hdev, cp->instance);
+		if (adv)
+			adv->expired = false;
+		hci_dev_unlock(hdev);
 
 		return hci_enable_ext_advertising_sync(hdev, cp->instance);
 	}

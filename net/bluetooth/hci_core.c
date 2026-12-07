@@ -1844,6 +1844,7 @@ struct adv_info *hci_add_adv_instance(struct hci_dev *hdev, u8 instance,
 
 	adv = hci_find_adv_instance(hdev, instance);
 	if (adv) {
+		adv->expired = false;
 		memset(adv->adv_data, 0, sizeof(adv->adv_data));
 		memset(adv->scan_rsp_data, 0, sizeof(adv->scan_rsp_data));
 		memset(adv->per_adv_data, 0, sizeof(adv->per_adv_data));

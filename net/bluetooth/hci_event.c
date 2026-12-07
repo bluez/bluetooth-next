@@ -6715,10 +6715,24 @@ static void hci_le_ext_adv_term_evt(struct hci_dev *hdev, void *data,
 		if (!adv)
 			goto unlock;
 
-		/* Remove advertising as it has been terminated */
 		instance = adv->instance;
-		hci_free_adv_instance(hdev, adv);
-		mgmt_advertising_removed(NULL, hdev, instance);
+
+		if (adv->periodic) {
+			/* The controller only ends the advertising of the set:
+			 * its periodic advertising goes on, and a BIG with it.
+			 * Keep the instance, so that both can still be stopped,
+			 * and mark it so that it is not advertised again by
+			 * itself.
+			 */
+			adv->enabled = false;
+			adv->expired = true;
+			if (hdev->cur_adv_instance == instance)
+				hdev->cur_adv_instance = 0x00;
+		} else {
+			/* Remove advertising as it has been terminated */
+			hci_free_adv_instance(hdev, adv);
+			mgmt_advertising_removed(NULL, hdev, instance);
+		}
 
 		list_for_each_entry_safe(adv, n, &hdev->adv_instances, list) {
 			if (adv->enabled)
