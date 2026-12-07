@@ -4,7 +4,7 @@
 $id: http://devicetree.org/schemas/net/bluetooth/qcom,wcn7850-bt.yaml#
 $schema: http://devicetree.org/meta-schemas/core.yaml#
 
-title: Qualcomm WCN7850 Bluetooth
+title: Qualcomm WCN7850 and WCN7861 Bluetooth
 
 maintainers:
   - Bartosz Golaszewski <brgl@bgdev.pl>
@@ -13,8 +13,14 @@ maintainers:
 
 properties:
   compatible:
-    enum:
-      - qcom,wcn7850-bt
+    oneOf:
+      - items:
+          - enum:
+              - qcom,wcn7861-bt
+          - const: qcom,wcn7850-bt
+
+      - enum:
+          - qcom,wcn7850-bt
 
   enable-gpios:
     maxItems: 1
@@ -73,6 +79,14 @@ allOf:
   - $ref: bluetooth-controller.yaml#
   - $ref: qcom,bluetooth-common.yaml
   - $ref: /schemas/serial/serial-peripheral-props.yaml#
+  - if:
+      properties:
+        compatible:
+          contains:
+            const: qcom,wcn7861-bt
+    then:
+      required:
+        - firmware-name
 
 unevaluatedProperties: false
 
@@ -80,8 +94,9 @@ examples:
   - |
     serial {
         bluetooth {
-            compatible = "qcom,wcn7850-bt";
+            compatible = "qcom,wcn7861-bt", "qcom,wcn7850-bt";
 
+            firmware-name = "qca/nvm.bin", "qca/rampatch.bin";
             max-speed = <3200000>;
             vddaon-supply = <&vreg_pmu_aon_0p59>;
             vddrfa0p8-supply = <&vreg_pmu_rfa_0p8>;
