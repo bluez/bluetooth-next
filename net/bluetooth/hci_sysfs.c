@@ -34,6 +34,27 @@ static int __match_tty(struct device *dev, const void *data)
 	return !strncmp(dev_name(dev), "rfcomm", 6);
 }
 
+/* Serializes hci_conn_del_sysfs() moving the rfcomm ttys out of a connection
+ * with hci_conn_detach_child() detaching one before it is unregistered.
+ */
+static DEFINE_MUTEX(hci_conn_child_lock);
+
+/* Detach @dev from the connection device it was moved under, if any.
+ *
+ * device_del() reads dev->parent once and later unlinks the device from
+ * that parent's klist, and a device_move() concurrent with device_del() acts
+ * on a device that is going away. Callers detach the device with this before
+ * unregistering it, so that hci_conn_del_sysfs() can't move it meanwhile.
+ */
+void hci_conn_detach_child(struct device *dev)
+{
+	mutex_lock(&hci_conn_child_lock);
+	if (dev->parent)
+		device_move(dev, NULL, DPM_ORDER_DEV_LAST);
+	mutex_unlock(&hci_conn_child_lock);
+}
+EXPORT_SYMBOL(hci_conn_detach_child);
+
 void hci_conn_init_sysfs(struct hci_conn *conn)
 {
 	struct hci_dev *hdev = conn->hdev;
@@ -79,6 +100,7 @@ void hci_conn_del_sysfs(struct hci_conn *conn)
 	/* If there are devices using the connection as parent reset it to NULL
 	 * before unregistering the device.
 	 */
+	mutex_lock(&hci_conn_child_lock);
 	while (1) {
 		struct device *dev;
 
@@ -88,6 +110,7 @@ void hci_conn_del_sysfs(struct hci_conn *conn)
 		device_move(dev, NULL, DPM_ORDER_DEV_LAST);
 		put_device(dev);
 	}
+	mutex_unlock(&hci_conn_child_lock);
 
 	device_unregister(&conn->dev);
 }
