@@ -1759,8 +1759,11 @@ int hci_enable_ext_advertising_sync(struct hci_dev *hdev, u8 instance)
 			hci_dev_unlock(hdev);
 			return -EINVAL;
 		}
-		/* If already enabled there is nothing to do */
-		if (adv->enabled) {
+		/* If already enabled there is nothing to do, and an instance
+		 * whose advertising has timed out stays as it is until it is
+		 * added again.
+		 */
+		if (adv->enabled || adv->expired) {
 			hci_dev_unlock(hdev);
 			return 0;
 		}
@@ -1805,7 +1808,20 @@ int hci_enable_ext_advertising_sync(struct hci_dev *hdev, u8 instance)
 
 int hci_start_ext_adv_sync(struct hci_dev *hdev, u8 instance)
 {
+	struct adv_info *adv;
+	bool expired;
 	int err;
+
+	/* Leave the set of an instance whose advertising has timed out as it
+	 * is: its periodic advertising goes on.
+	 */
+	hci_dev_lock(hdev);
+	adv = instance ? hci_find_adv_instance(hdev, instance) : NULL;
+	expired = adv && adv->expired;
+	hci_dev_unlock(hdev);
+
+	if (expired)
+		return 0;
 
 	err = hci_setup_ext_adv_instance_sync(hdev, instance);
 	if (err)
@@ -2044,6 +2060,15 @@ int hci_start_per_adv_sync(struct hci_dev *hdev, u8 instance, u8 sid,
 	hci_disable_per_advertising_sync(hdev, instance);
 
 	if (instance) {
+		/* Disable the advertising of an instance which exists before
+		 * it is turned into periodic advertising: a timeout which
+		 * ends meanwhile would mark the instance as expired, and its
+		 * advertising would not be enabled below.
+		 */
+		err = hci_disable_ext_adv_instance_sync(hdev, instance);
+		if (err && err != -EINVAL)
+			return err;
+
 		hci_dev_lock(hdev);
 
 		adv = hci_find_adv_instance(hdev, instance);
@@ -2063,6 +2088,7 @@ int hci_start_per_adv_sync(struct hci_dev *hdev, u8 instance, u8 sid,
 
 			/* Turn it into periodic advertising */
 			adv->periodic = true;
+			adv->expired = false;
 			adv->per_adv_data_len = data_len;
 			if (data)
 				memcpy(adv->per_adv_data, data, data_len);
@@ -2387,6 +2413,14 @@ int hci_schedule_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 	if (!adv) {
 		hci_dev_unlock(hdev);
 		return -ENOENT;
+	}
+
+	/* An instance whose advertising has timed out is not advertised
+	 * again by itself.
+	 */
+	if (adv->expired) {
+		hci_dev_unlock(hdev);
+		return 0;
 	}
 
 	/* A zero timeout means unlimited advertising. As long as there is
