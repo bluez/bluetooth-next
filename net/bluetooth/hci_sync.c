@@ -5978,7 +5978,14 @@ static int hci_dev_setup_sync(struct hci_dev *hdev)
 		    !bacmp(&hdev->public_addr, BDADDR_ANY))
 			hci_dev_get_bd_addr_from_property(hdev);
 
-		if (invalid_bdaddr && bacmp(&hdev->public_addr, BDADDR_ANY) &&
+		/* A controller with non-persistent setup (e.g. QCA WCN
+		 * chips, which reload their firmware at every power on)
+		 * forgets a public address configured through mgmt: program
+		 * it again after every setup, not only after the first one.
+		 */
+		if ((invalid_bdaddr ||
+		     hci_test_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP)) &&
+		    bacmp(&hdev->public_addr, BDADDR_ANY) &&
 		    hdev->set_bdaddr) {
 			ret = hdev->set_bdaddr(hdev, &hdev->public_addr);
 			if (!ret)
