@@ -5325,7 +5325,6 @@ static void hci_link_key_notify_evt(struct hci_dev *hdev, void *data,
 	struct hci_conn *conn;
 	struct link_key *key;
 	bool persistent;
-	u8 pin_len = 0;
 
 	bt_dev_dbg(hdev, "");
 
@@ -5355,7 +5354,7 @@ static void hci_link_key_notify_evt(struct hci_dev *hdev, void *data,
 		goto unlock;
 
 	key = hci_add_link_key(hdev, conn, &ev->bdaddr, ev->link_key,
-			        ev->key_type, pin_len, &persistent);
+			       ev->key_type, conn->pin_length, &persistent);
 	if (!key)
 		goto unlock;
 
