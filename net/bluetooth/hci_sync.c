@@ -2248,13 +2248,37 @@ int hci_enable_advertising(struct hci_dev *hdev)
 	return hci_cmd_sync_queue(hdev, enable_advertising_sync, NULL, NULL);
 }
 
+/* Instance 0 stands for the advertising set with handle 0x00, which an
+ * instance uses as well if the controller has a single set: disable the
+ * periodic advertising of that instance.
+ */
+static void hci_disable_per_adv_handle_0_sync(struct hci_dev *hdev)
+{
+	struct adv_info *adv;
+	u8 instance = 0;
+
+	hci_dev_lock(hdev);
+
+	list_for_each_entry(adv, &hdev->adv_instances, list) {
+		if (!adv->handle && adv->periodic_enabled) {
+			instance = adv->instance;
+			break;
+		}
+	}
+
+	hci_dev_unlock(hdev);
+
+	if (instance)
+		hci_disable_per_advertising_sync(hdev, instance);
+}
+
 int hci_remove_ext_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 				     struct sock *sk)
 {
 	struct adv_info *adv = NULL;
 	u8 handle = instance;
 	bool global = false;
-	int err;
+	int err, pa_err = 0;
 
 	if (!ext_adv_capable(hdev))
 		return 0;
@@ -2262,6 +2286,16 @@ int hci_remove_ext_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 	err = hci_disable_ext_adv_instance_sync(hdev, instance);
 	if (err)
 		return err;
+
+	/* The controller refuses to remove an advertising set which has
+	 * periodic advertising enabled. If disabling it fails, the result
+	 * of the removal below decides: the controller may not have the set
+	 * any more.
+	 */
+	if (instance)
+		pa_err = hci_disable_per_advertising_sync(hdev, instance);
+	else
+		hci_disable_per_adv_handle_0_sync(hdev);
 
 	if (instance) {
 		hci_dev_lock(hdev);
@@ -2293,6 +2327,12 @@ int hci_remove_ext_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 					       HCI_CMD_TIMEOUT, sk);
 		if (err)
 			return err;
+	} else if (pa_err) {
+		/* No removal is sent, so nothing has shown whether periodic
+		 * advertising is still enabled: return the error of disabling
+		 * it, and the instance keeps its periodic_enabled mark.
+		 */
+		return pa_err;
 	}
 
 	/* hci_cc_le_remove_adv_set() removes the instance numbered as the
@@ -2392,6 +2432,42 @@ int hci_schedule_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 	return hci_start_adv_sync(hdev, instance);
 }
 
+/* Copy the instance identifiers in list order under hdev->lock.
+ * There are at most U8_MAX instances, with identifiers 1..U8_MAX.
+ * Callers can then wait for commands without retaining list pointers.
+ */
+static size_t adv_instance_list_copy(struct hci_dev *hdev, u8 *ids)
+{
+	struct adv_info *adv;
+	size_t n = 0;
+
+	hci_dev_lock(hdev);
+
+	list_for_each_entry(adv, &hdev->adv_instances, list)
+		ids[n++] = adv->instance;
+
+	hci_dev_unlock(hdev);
+
+	return n;
+}
+
+/* The controller refuses to clear the advertising sets while one of them has
+ * periodic advertising enabled. An error does not end this: the controller
+ * may not have the set any more, and the result of LE Clear Advertising Sets,
+ * which follows, decides.
+ */
+void hci_disable_per_advertising_all_sync(struct hci_dev *hdev)
+{
+	u8 ids[U8_MAX];
+	size_t i, n;
+
+	n = adv_instance_list_copy(hdev, ids);
+
+	/* Does nothing for an instance without periodic advertising */
+	for (i = 0; i < n; i++)
+		hci_disable_per_advertising_sync(hdev, ids[i]);
+}
+
 static int hci_clear_adv_sets_sync(struct hci_dev *hdev, struct sock *sk)
 {
 	int err;
@@ -2403,6 +2479,8 @@ static int hci_clear_adv_sets_sync(struct hci_dev *hdev, struct sock *sk)
 	err = hci_disable_ext_adv_instance_sync(hdev, 0x00);
 	if (err)
 		return err;
+
+	hci_disable_per_advertising_all_sync(hdev);
 
 	return __hci_cmd_sync_status_sk(hdev, HCI_OP_LE_CLEAR_ADV_SETS,
 					0, NULL, 0, HCI_CMD_TIMEOUT, sk);
@@ -2989,25 +3067,6 @@ static int hci_pause_advertising_sync(struct hci_dev *hdev)
 	hdev->advertising_old_state = old_state;
 
 	return 0;
-}
-
-/* Copy the instance identifiers in list order under hdev->lock.
- * There are at most U8_MAX instances, with identifiers 1..U8_MAX.
- * Callers can then wait for commands without retaining list pointers.
- */
-static size_t adv_instance_list_copy(struct hci_dev *hdev, u8 *ids)
-{
-	struct adv_info *adv;
-	size_t n = 0;
-
-	hci_dev_lock(hdev);
-
-	list_for_each_entry(adv, &hdev->adv_instances, list)
-		ids[n++] = adv->instance;
-
-	hci_dev_unlock(hdev);
-
-	return n;
 }
 
 /* This function enables all user advertising instances */
