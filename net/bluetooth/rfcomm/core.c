@@ -779,7 +779,9 @@ static struct rfcomm_session *rfcomm_session_del(struct rfcomm_session *s)
 	list_del(&s->list);
 
 	rfcomm_session_clear_timer(s);
+	rfcomm_unlock();
 	sock_release(s->sock);
+	rfcomm_lock();
 	kfree(s);
 
 	if (state != BT_LISTEN)
