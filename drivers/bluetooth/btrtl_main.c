@@ -73,6 +73,7 @@ enum btrtl_chip_id {
 	CHIP_ID_8922A = 44,
 	CHIP_ID_8852BT = 47,
 	CHIP_ID_8761C = 51,
+	CHIP_ID_8922D = 55,
 };
 
 static const struct id_table ic_id_table[] = {
@@ -309,6 +310,15 @@ static const struct id_table ic_id_table[] = {
 	  .fw_name  = "rtl_bt/rtl8852btu_fw",
 	  .cfg_name = "rtl_bt/rtl8852btu_config",
 	  .hw_info  = "rtl8852btu" },
+
+	/* 8922DU */
+	{ IC_INFO(RTL_ROM_LMP_8922A, 0xd, 0xe, HCI_USB),
+	  .config_needed = false,
+	  .has_rom_version = true,
+	  .has_msft_ext = true,
+	  .fw_name  = "rtl_bt/rtl8922du_fw",
+	  .cfg_name = "rtl_bt/rtl8922du_config",
+	  .hw_info  = "rtl8922du" },
 
 	};
 
@@ -1211,6 +1221,16 @@ next:
 		return btrtl_dev;
 	}
 
+	/* 8922D always reports its chip id; without it the key id and the
+	 * v3 images cannot be selected.
+	 */
+	if (lmp_subver == RTL_ROM_LMP_8922A && hci_rev == 0x000d &&
+	    !btrtl_dev->project_id) {
+		rtl_dev_err(hdev, "failed to read chip id");
+		ret = -EIO;
+		goto err_free;
+	}
+
 	if (btrtl_dev->ic_info->has_rom_version) {
 		ret = rtl_read_rom_version(hdev, &btrtl_dev->rom_version);
 		if (ret)
@@ -1266,7 +1286,11 @@ next:
 		goto err_free;
 	}
 
-	if (btrtl_dev->ic_info->cfg_name && !btrtl_dev->key_id) {
+	/* V3_2 chips load a config per image in rtlbt_parse_config() and
+	 * do not use the chip config, so do not load it for them.
+	 */
+	if (btrtl_dev->ic_info->cfg_name && !btrtl_dev->key_id &&
+	    btrtl_dev->project_id < CHIP_ID_V3_BASE) {
 		if (postfix) {
 			snprintf(cfg_name, sizeof(cfg_name), "%s-%s.bin",
 				 btrtl_dev->ic_info->cfg_name, postfix);
@@ -1370,6 +1394,7 @@ void btrtl_set_quirks(struct hci_dev *hdev, struct btrtl_device_info *btrtl_dev)
 	case CHIP_ID_8922A:
 	case CHIP_ID_8852BT:
 	case CHIP_ID_8761C:
+	case CHIP_ID_8922D:
 		hci_set_quirk(hdev, HCI_QUIRK_WIDEBAND_SPEECH_SUPPORTED);
 
 		/* RTL8852C needs to transmit mSBC data continuously without
@@ -1630,3 +1655,7 @@ MODULE_FIRMWARE("rtl_bt/rtl8852cu_fw_v2.bin");
 MODULE_FIRMWARE("rtl_bt/rtl8852cu_config.bin");
 MODULE_FIRMWARE("rtl_bt/rtl8922au_fw.bin");
 MODULE_FIRMWARE("rtl_bt/rtl8922au_config.bin");
+MODULE_FIRMWARE("rtl_bt/rtl8922du_fw.bin");
+MODULE_FIRMWARE("rtl_bt/rtl8922du_config_f000.bin");
+MODULE_FIRMWARE("rtl_bt/rtl8922du_config_f001.bin");
+MODULE_FIRMWARE("rtl_bt/rtl8922du_config_f002.bin");
