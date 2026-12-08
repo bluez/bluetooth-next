@@ -1350,6 +1350,7 @@ struct link_key *__hci_add_link_key(struct hci_dev *hdev, struct hci_conn *conn,
 	if (old_key) {
 		old_key_type = old_key->type;
 		key = old_key;
+		key->enc_size = 0;
 	} else {
 		old_key_type = conn ? conn->key_type : 0xff;
 		key = kzalloc_obj(*key);
@@ -1371,12 +1372,16 @@ struct link_key *__hci_add_link_key(struct hci_dev *hdev, struct hci_conn *conn,
 
 	bacpy(&key->bdaddr, bdaddr);
 	memcpy(key->val, val, HCI_LINK_KEY_SIZE);
-	key->pin_len = pin_len;
 
-	if (type == HCI_LK_CHANGED_COMBINATION)
+	if (type == HCI_LK_CHANGED_COMBINATION) {
 		key->type = old_key_type;
-	else
+	} else {
 		key->type = type;
+		key->pin_len = pin_len;
+	}
+
+	if (key->type != HCI_LK_COMBINATION)
+		key->pin_len = 0;
 
 	if (!old_key)
 		list_add_rcu(&key->list, &hdev->link_keys);
