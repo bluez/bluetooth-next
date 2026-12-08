@@ -1350,6 +1350,7 @@ struct link_key *__hci_add_link_key(struct hci_dev *hdev, struct hci_conn *conn,
 	if (old_key) {
 		old_key_type = old_key->type;
 		key = old_key;
+		key->enc_size = 0;
 	} else {
 		old_key_type = conn ? conn->key_type : 0xff;
 		key = kzalloc_obj(*key);

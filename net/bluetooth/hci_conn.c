@@ -3529,7 +3529,7 @@ u8 *hci_conn_key_enc_size(struct hci_conn *conn)
 		if (!key)
 			return NULL;
 
-		return &key->pin_len;
+		return &key->enc_size;
 	} else if (conn->type == LE_LINK) {
 		struct smp_ltk *ltk;
 
