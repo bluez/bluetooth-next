@@ -791,6 +791,13 @@ static int terminate_big_sync(struct hci_dev *hdev, void *data)
 		err = hci_le_terminate_big_sync(hdev, d->big,
 						HCI_ERROR_LOCAL_HOST_TERM);
 
+	/* Not an advertising set the BIG never had: it was refused on the
+	 * instance of a train which was set up over MGMT, or for the SID of
+	 * one.
+	 */
+	if (!hci_per_adv_set_of_big(hdev, d->bis))
+		return err;
+
 	hci_disable_per_advertising_sync(hdev, d->bis);
 	hci_remove_ext_adv_instance_sync(hdev, d->bis, NULL);
 
@@ -1730,6 +1737,15 @@ static int qos_set_bis(struct hci_dev *hdev, struct bt_iso_qos_ext *qos)
 		 */
 		for (bis = 0x01; bis < hdev->le_num_of_adv_sets;
 		     bis++) {
+			struct adv_info *adv;
+
+			/* A BIG is refused on an instance which was made
+			 * periodic over MGMT.
+			 */
+			adv = hci_find_adv_instance(hdev, bis);
+			if (adv && (hci_adv_per_adv_params_set(adv) ||
+				    adv->per_adv_cmd))
+				continue;
 
 			conn = hci_conn_hash_lookup_bis(hdev, BDADDR_ANY, bis);
 			if (!conn)
