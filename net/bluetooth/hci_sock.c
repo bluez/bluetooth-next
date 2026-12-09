@@ -1208,6 +1208,7 @@ static int hci_sock_bind(struct socket *sock, struct sockaddr_unsized *addr,
 	struct sock *sk = sock->sk;
 	struct hci_dev *hdev = NULL;
 	struct sk_buff *skb;
+	bool discov_disabled = false;
 	int len, err = 0;
 
 	BT_DBG("sock %p sk %p", sock, sk);
@@ -1329,8 +1330,14 @@ static int hci_sock_bind(struct socket *sock, struct sockaddr_unsized *addr,
 			goto done;
 		}
 
+		discov_disabled = hci_dev_test_flag(hdev, HCI_MGMT);
+		if (discov_disabled)
+			disable_delayed_work_sync(&hdev->discov_off);
+
 		hci_dev_lock(hdev);
 		mgmt_index_removed(hdev);
+		if (discov_disabled)
+			enable_delayed_work(&hdev->discov_off);
 		hci_dev_unlock(hdev);
 
 		err = hci_dev_open(hdev->id);
