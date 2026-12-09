@@ -428,6 +428,8 @@ static void __iucv_sock_close(struct sock *sk)
 				timeo = sk->sk_lingertime;
 			else
 				timeo = IUCV_DISCONN_TIMEOUT;
+			if (!sock_close_has_waiter())
+				timeo = min(timeo, IUCV_DISCONN_TIMEOUT);
 			iucv_sock_wait(sk,
 					iucv_sock_in_state(sk, IUCV_CLOSED, 0),
 					timeo);
