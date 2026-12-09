@@ -2392,6 +2392,134 @@ int hci_schedule_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 	return hci_start_adv_sync(hdev, instance);
 }
 
+/* Copy the instance identifiers in list order under hdev->lock.
+ * There are at most U8_MAX instances, with identifiers 1..U8_MAX.
+ * Callers can then wait for commands without retaining list pointers.
+ */
+static size_t adv_instance_list_copy(struct hci_dev *hdev, u8 *ids)
+{
+	struct adv_info *adv;
+	size_t n = 0;
+
+	hci_dev_lock(hdev);
+
+	list_for_each_entry(adv, &hdev->adv_instances, list)
+		ids[n++] = adv->instance;
+
+	hci_dev_unlock(hdev);
+
+	return n;
+}
+
+/* The controller refuses LE Clear Advertising Sets while one of the sets has
+ * periodic advertising enabled. A status of the controller does not end
+ * this: it may not have the set any more, and the result of LE Clear
+ * Advertising Sets, which follows, decides. A command which did not get
+ * through does: the next one would not either, and would only wait for its
+ * timeout as well.
+ */
+static int hci_disable_per_advertising_all_sync(struct hci_dev *hdev)
+{
+	u8 ids[U8_MAX];
+	size_t i, n;
+	int err;
+
+	if (!ext_adv_capable(hdev))
+		return 0;
+
+	n = adv_instance_list_copy(hdev, ids);
+
+	/* Does nothing for an instance without periodic advertising */
+	for (i = 0; i < n; i++) {
+		err = hci_disable_per_advertising_sync(hdev, ids[i]);
+		if (err < 0)
+			return err;
+	}
+
+	return 0;
+}
+
+/* The first BIG which has been created and is not terminated yet */
+static u8 hci_find_created_big(struct hci_dev *hdev)
+{
+	struct hci_conn *conn;
+
+	lockdep_assert_held(&hdev->lock);
+
+	list_for_each_entry(conn, &hdev->conn_hash.list, list) {
+		if (conn->type == BIS_LINK && conn->role == HCI_ROLE_MASTER &&
+		    test_bit(HCI_CONN_BIG_CREATED, conn->flags))
+			return conn->iso_qos.bcast.big;
+	}
+
+	return BT_ISO_QOS_BIG_UNSET;
+}
+
+/* The controller has terminated the BIG, or does not know it: its BISes are
+ * gone, as after hci_disconnect_all_sync(), and none of them is left with a
+ * BIG to terminate. That includes one which is kept open for a socket to
+ * bind to it again. Deleting one may delete others which are linked to it:
+ * look for the next one from the start.
+ */
+static void hci_big_terminated(struct hci_dev *hdev, u8 big)
+{
+	struct hci_conn *conn;
+	bool found;
+
+	lockdep_assert_held(&hdev->lock);
+
+	list_for_each_entry(conn, &hdev->conn_hash.list, list) {
+		if (conn->type == BIS_LINK && conn->role == HCI_ROLE_MASTER &&
+		    conn->iso_qos.bcast.big == big)
+			clear_bit(HCI_CONN_BIG_CREATED, conn->flags);
+	}
+
+	do {
+		found = false;
+
+		list_for_each_entry(conn, &hdev->conn_hash.list, list) {
+			if (conn->type != BIS_LINK ||
+			    conn->role != HCI_ROLE_MASTER ||
+			    conn->iso_qos.bcast.big != big)
+				continue;
+
+			hci_conn_failed(conn, HCI_ERROR_LOCAL_HOST_TERM);
+			found = true;
+			break;
+		}
+	} while (found);
+}
+
+/* A BIG is terminated before the periodic advertising which carries its
+ * BIGInfo is disabled, see terminate_big_sync(). That one is queued when the
+ * last BIS of the BIG is closed, which is too late for power off: terminate
+ * here what has been created. A BIG stays as it is if the command did not
+ * get through, and the power off ends there.
+ */
+static int hci_terminate_bigs_sync(struct hci_dev *hdev)
+{
+	u8 big;
+	int err;
+
+	while (1) {
+		hci_dev_lock(hdev);
+		big = hci_find_created_big(hdev);
+		hci_dev_unlock(hdev);
+
+		if (big == BT_ISO_QOS_BIG_UNSET)
+			return 0;
+
+		err = hci_le_terminate_big_sync(hdev, big,
+						HCI_ERROR_LOCAL_HOST_TERM);
+		if (err < 0)
+			return err;
+
+		hci_dev_lock(hdev);
+		hci_big_terminated(hdev, big);
+		hci_dev_unlock(hdev);
+	}
+}
+
 static int hci_clear_adv_sets_sync(struct hci_dev *hdev, struct sock *sk)
 {
 	int err;
@@ -2989,25 +3117,6 @@ static int hci_pause_advertising_sync(struct hci_dev *hdev)
 	hdev->advertising_old_state = old_state;
 
 	return 0;
-}
-
-/* Copy the instance identifiers in list order under hdev->lock.
- * There are at most U8_MAX instances, with identifiers 1..U8_MAX.
- * Callers can then wait for commands without retaining list pointers.
- */
-static size_t adv_instance_list_copy(struct hci_dev *hdev, u8 *ids)
-{
-	struct adv_info *adv;
-	size_t n = 0;
-
-	hci_dev_lock(hdev);
-
-	list_for_each_entry(adv, &hdev->adv_instances, list)
-		ids[n++] = adv->instance;
-
-	hci_dev_unlock(hdev);
-
-	return n;
 }
 
 /* This function enables all user advertising instances */
@@ -6774,6 +6883,7 @@ static int hci_disconnect_all_sync(struct hci_dev *hdev, u8 reason)
 
 /* This function perform power off HCI command sequence as follows:
  *
+ * Disable Periodic Advertising
  * Clear Advertising
  * Stop Discovery
  * Disconnect all connections
@@ -6795,6 +6905,15 @@ static int hci_power_off_sync(struct hci_dev *hdev)
 		if (err)
 			goto out;
 	}
+
+	/* A BIG goes before its periodic advertising, and periodic advertising
+	 * before the advertising sets are cleared.
+	 */
+	err = hci_terminate_bigs_sync(hdev);
+	if (!err)
+		err = hci_disable_per_advertising_all_sync(hdev);
+	if (err)
+		goto out;
 
 	err = hci_clear_adv_sync(hdev, NULL, false);
 	if (err)
