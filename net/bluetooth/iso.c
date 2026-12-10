@@ -1484,7 +1484,7 @@ done:
 	return err;
 }
 
-static int iso_listen_bis(struct sock *sk)
+static int iso_listen_bis(struct sock *sk, int backlog)
 {
 	struct iso_conn *conn;
 	struct hci_conn *hcon;
@@ -1502,16 +1502,6 @@ static int iso_listen_bis(struct sock *sk)
 
 	BT_DBG("%pMR -> %pMR (SID 0x%2.2x)", &src, &dst, bc_sid);
 
-	write_lock(&iso_sk_list.lock);
-
-	if (__iso_get_sock_listen_by_sid(&src, &dst, bc_sid))
-		err = -EADDRINUSE;
-
-	write_unlock(&iso_sk_list.lock);
-
-	if (err)
-		return err;
-
 	hdev = hci_get_route(&dst, &src, src_type);
 	if (!hdev)
 		return -EHOSTUNREACH;
@@ -1519,10 +1509,19 @@ static int iso_listen_bis(struct sock *sk)
 	hci_dev_lock(hdev);
 	lock_sock(sk);
 
-	if (sk->sk_state != BT_BOUND || iso_pi(sk)->conn) {
+	if (sk->sk_state != BT_BOUND || iso_pi(sk)->conn ||
+	    sock_flag(sk, SOCK_ZAPPED) || sk->sk_shutdown) {
 		err = -EBADFD;
 		goto unlock;
 	}
+
+	read_lock(&iso_sk_list.lock);
+	if (__iso_get_sock_listen_by_sid(&iso_pi(sk)->src, &iso_pi(sk)->dst,
+					 iso_pi(sk)->bc_sid))
+		err = -EADDRINUSE;
+	read_unlock(&iso_sk_list.lock);
+	if (err)
+		goto unlock;
 
 	/* Fail if the QoS was set for the other type */
 	if (!iso_qos_check_type(&iso_pi(sk)->qos, BT_ISO_QOS_BCAST)) {
@@ -1555,9 +1554,32 @@ static int iso_listen_bis(struct sock *sk)
 	}
 
 	err = iso_chan_add(conn, sk, NULL);
-	iso_conn_put(conn);
-	if (err)
+	if (err) {
+		iso_conn_put(conn);
+		hci_conn_drop(hcon);
 		goto unlock;
+	}
+
+	write_lock(&iso_sk_list.lock);
+	if (__iso_get_sock_listen_by_sid(&iso_pi(sk)->src, &iso_pi(sk)->dst,
+					 iso_pi(sk)->bc_sid)) {
+		write_unlock(&iso_sk_list.lock);
+		iso_conn_lock(conn);
+		conn->sk = NULL;
+		iso_conn_unlock(conn);
+		iso_pi(sk)->conn = NULL;
+		iso_conn_put(conn);
+		iso_conn_put(conn);
+		hci_conn_drop(hcon);
+		err = -EADDRINUSE;
+		goto unlock;
+	}
+	sk->sk_max_ack_backlog = backlog;
+	sk->sk_ack_backlog = 0;
+	sk->sk_state = BT_LISTEN;
+	write_unlock(&iso_sk_list.lock);
+
+	iso_conn_put(conn);
 
 unlock:
 	release_sock(sk);
@@ -1566,7 +1588,7 @@ unlock:
 	return err;
 }
 
-static int iso_listen_cis(struct sock *sk)
+static int iso_listen_cis(struct sock *sk, int backlog)
 {
 	int err = 0;
 
@@ -1578,9 +1600,16 @@ static int iso_listen_cis(struct sock *sk)
 
 	write_lock(&iso_sk_list.lock);
 
-	if (__iso_get_sock_listen_by_addr(&iso_pi(sk)->src, &iso_pi(sk)->dst))
+	if (__iso_get_sock_listen_by_addr(&iso_pi(sk)->src, &iso_pi(sk)->dst)) {
 		err = -EADDRINUSE;
+		goto unlock;
+	}
 
+	sk->sk_max_ack_backlog = backlog;
+	sk->sk_ack_backlog = 0;
+	sk->sk_state = BT_LISTEN;
+
+unlock:
 	write_unlock(&iso_sk_list.lock);
 
 	return err;
@@ -1596,7 +1625,8 @@ static int iso_sock_listen(struct socket *sock, int backlog)
 	sock_hold(sk);
 	lock_sock(sk);
 
-	if (sk->sk_state != BT_BOUND) {
+	if (sk->sk_state != BT_BOUND || sock_flag(sk, SOCK_ZAPPED) ||
+	    sk->sk_shutdown) {
 		err = -EBADFD;
 		goto done;
 	}
@@ -1607,23 +1637,16 @@ static int iso_sock_listen(struct socket *sock, int backlog)
 	}
 
 	if (!bacmp(&iso_pi(sk)->dst, BDADDR_ANY)) {
-		err = iso_listen_cis(sk);
+		err = iso_listen_cis(sk, backlog);
 	} else {
 		/* Drop sock lock to avoid potential
 		 * deadlock with the hdev lock.
 		 */
 		release_sock(sk);
-		err = iso_listen_bis(sk);
-		lock_sock(sk);
+		err = iso_listen_bis(sk, backlog);
+		sock_put(sk);
+		return err;
 	}
-
-	if (err)
-		goto done;
-
-	sk->sk_max_ack_backlog = backlog;
-	sk->sk_ack_backlog = 0;
-
-	sk->sk_state = BT_LISTEN;
 
 done:
 	release_sock(sk);
