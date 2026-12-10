@@ -6580,6 +6580,16 @@ static void le_conn_complete_evt(struct hci_dev *hdev, u8 status,
 	conn->le_supv_timeout = supervision_timeout;
 	le_conn_update_rate(hdev, conn);
 
+	/* Covers accept list connections, and hints changed while an RPA
+	 * kept MGMT from finding the pending connection.
+	 */
+	if (conn->role == HCI_ROLE_MASTER) {
+		params = hci_conn_params_lookup(hdev, &conn->dst,
+						conn->dst_type);
+		conn->le_min_ce_len = params ? params->min_ce_len : 0;
+		conn->le_max_ce_len = params ? params->max_ce_len : 0;
+	}
+
 	hci_debugfs_create_conn(conn);
 	hci_conn_add_sysfs(conn);
 
@@ -6609,8 +6619,12 @@ static void le_conn_complete_evt(struct hci_dev *hdev, u8 status,
 
 			switch (params->auto_connect) {
 			case HCI_AUTO_CONN_EXPLICIT:
-				hci_conn_params_del(hdev, &conn->dst,
-						    conn->dst_type);
+				if (hci_conn_params_has_ce_len(params))
+					params->auto_connect =
+						HCI_AUTO_CONN_DISABLED;
+				else
+					hci_conn_params_del(hdev, &conn->dst,
+							    conn->dst_type);
 				break;
 			case HCI_AUTO_CONN_REPORT:
 				hci_pend_le_list_add(params,
@@ -7675,8 +7689,8 @@ static void hci_le_remote_conn_param_req_evt(struct hci_dev *hdev, void *data,
 	cp.interval_max = ev->interval_max;
 	cp.latency = ev->latency;
 	cp.timeout = ev->timeout;
-	cp.min_ce_len = 0;
-	cp.max_ce_len = 0;
+	cp.min_ce_len = hcon->le_min_ce_len;
+	cp.max_ce_len = hcon->le_max_ce_len;
 
 	hci_send_cmd(hdev, HCI_OP_LE_CONN_PARAM_REQ_REPLY, sizeof(cp), &cp);
 

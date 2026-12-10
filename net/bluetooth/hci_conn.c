@@ -117,6 +117,10 @@ void hci_connect_le_scan_cleanup(struct hci_conn *conn, u8 status)
 
 	switch (params->auto_connect) {
 	case HCI_AUTO_CONN_EXPLICIT:
+		if (hci_conn_params_has_ce_len(params)) {
+			params->auto_connect = HCI_AUTO_CONN_DISABLED;
+			break;
+		}
 		hci_conn_params_del(hdev, bdaddr, bdaddr_type);
 		/* return instead of break to avoid duplicate scan update */
 		return;
@@ -536,9 +540,9 @@ static int le_conn_update_sync(struct hci_dev *hdev, void *data)
 	cp.conn_interval_max	= cpu_to_le16(d->max);
 	cp.conn_latency		= cpu_to_le16(d->latency);
 	cp.supervision_timeout	= cpu_to_le16(d->to_multiplier);
-	cp.min_ce_len		= cpu_to_le16(0x0000);
-	cp.max_ce_len		= cpu_to_le16(0x0000);
-	timeout			= conn->conn_timeout;
+	cp.min_ce_len		= conn->le_min_ce_len;
+	cp.max_ce_len		= conn->le_max_ce_len;
+	timeout			= conn->conn_timeout ?: HCI_LE_CONN_TIMEOUT;
 
 	hci_dev_unlock(hdev);
 

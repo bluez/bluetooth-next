@@ -2485,6 +2485,9 @@ void hci_conn_params_clear_disabled(struct hci_dev *hdev)
 		if (params->auto_connect != HCI_AUTO_CONN_DISABLED)
 			continue;
 
+		if (hci_conn_params_has_ce_len(params))
+			continue;
+
 		/* If trying to establish one time connection to disabled
 		 * device, leave the params, but mark them as just once.
 		 */
