@@ -7643,6 +7643,7 @@ static void hci_le_remote_conn_param_req_evt(struct hci_dev *hdev, void *data,
 {
 	struct hci_ev_le_remote_conn_param_req *ev = data;
 	struct hci_cp_le_conn_param_req_reply cp;
+	struct hci_ce_len ce_len;
 	struct hci_conn *hcon;
 	u16 handle, min, max, latency, timeout;
 
@@ -7700,8 +7701,9 @@ static void hci_le_remote_conn_param_req_evt(struct hci_dev *hdev, void *data,
 	cp.interval_max = ev->interval_max;
 	cp.latency = ev->latency;
 	cp.timeout = ev->timeout;
-	cp.min_ce_len = 0;
-	cp.max_ce_len = 0;
+	ce_len = hci_conn_get_ce_len(hcon);
+	cp.min_ce_len = ce_len.min;
+	cp.max_ce_len = ce_len.max;
 
 	hci_send_cmd(hdev, HCI_OP_LE_CONN_PARAM_REQ_REPLY, sizeof(cp), &cp);
 

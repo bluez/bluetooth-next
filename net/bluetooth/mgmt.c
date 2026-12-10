@@ -130,6 +130,7 @@ static const u16 mgmt_commands[] = {
 	MGMT_OP_MESH_SEND,
 	MGMT_OP_MESH_SEND_CANCEL,
 	MGMT_OP_HCI_CMD_SYNC,
+	MGMT_OP_LOAD_CONN_EVENT_LEN,
 };
 
 static const u16 mgmt_events[] = {
@@ -3408,6 +3409,7 @@ static int unpair_device(struct sock *sk, struct hci_dev *hdev, void *data,
 					sizeof(rp));
 		goto unlock;
 	}
+	hci_ce_len_del(hdev, &cp->addr.bdaddr, addr_type);
 
 	conn = hci_conn_hash_lookup_le(hdev, &cp->addr.bdaddr, addr_type);
 	if (!conn) {
@@ -8251,16 +8253,13 @@ static int remove_device(struct sock *sk, struct hci_dev *hdev,
 
 		params = hci_conn_params_lookup(hdev, &cp->addr.bdaddr,
 						addr_type);
-		if (!params) {
-			err = mgmt_cmd_complete(sk, hdev->id,
-						MGMT_OP_REMOVE_DEVICE,
-						MGMT_STATUS_INVALID_PARAMS,
-						&cp->addr, sizeof(cp->addr));
-			goto unlock;
-		}
-
-		if (params->auto_connect == HCI_AUTO_CONN_DISABLED ||
+		if (!params || params->auto_connect == HCI_AUTO_CONN_DISABLED ||
 		    params->auto_connect == HCI_AUTO_CONN_EXPLICIT) {
+			if (hci_ce_len_del(hdev, &cp->addr.bdaddr, addr_type)) {
+				device_removed(sk, hdev, &cp->addr.bdaddr,
+					       cp->addr.type);
+				goto complete;
+			}
 			err = mgmt_cmd_complete(sk, hdev->id,
 						MGMT_OP_REMOVE_DEVICE,
 						MGMT_STATUS_INVALID_PARAMS,
@@ -8268,6 +8267,7 @@ static int remove_device(struct sock *sk, struct hci_dev *hdev,
 			goto unlock;
 		}
 
+		hci_ce_len_del(hdev, &cp->addr.bdaddr, addr_type);
 		hci_conn_params_free(params);
 
 		device_removed(sk, hdev, &cp->addr.bdaddr, cp->addr.type);
@@ -8302,6 +8302,7 @@ static int remove_device(struct sock *sk, struct hci_dev *hdev,
 			hci_conn_params_free(p);
 		}
 
+		hci_ce_len_clear(hdev);
 		bt_dev_dbg(hdev, "All LE connection parameters were removed");
 	}
 
@@ -8588,6 +8589,39 @@ static int load_conn_subrate(struct sock *sk, struct hci_dev *hdev, void *data,
 
 	return mgmt_cmd_complete(sk, hdev->id, MGMT_OP_LOAD_CONN_SUBRATE, 0,
 				 NULL, 0);
+}
+
+static int load_conn_event_len(struct sock *sk, struct hci_dev *hdev,
+			       void *data, u16 len)
+{
+	struct mgmt_cp_load_conn_event_len *cp = data;
+	struct mgmt_rp_load_conn_event_len rp = { .addr = cp->addr };
+	struct hci_ce_len ce_len = { .min = cp->min_ce_len, .max = cp->max_ce_len };
+	u8 status = MGMT_STATUS_INVALID_PARAMS;
+	u8 type;
+	int err;
+
+	if (!lmp_le_capable(hdev)) {
+		status = MGMT_STATUS_NOT_SUPPORTED;
+		goto complete;
+	}
+
+	if (cp->addr.type != BDADDR_LE_PUBLIC && cp->addr.type != BDADDR_LE_RANDOM)
+		goto complete;
+	type = le_addr_type(cp->addr.type);
+	if (!bacmp(&cp->addr.bdaddr, BDADDR_ANY) ||
+	    !hci_is_identity_address(&cp->addr.bdaddr, type) ||
+	    le16_to_cpu(ce_len.min) > le16_to_cpu(ce_len.max))
+		goto complete;
+
+	hci_dev_lock(hdev);
+	err = hci_ce_len_set(hdev, &cp->addr.bdaddr, type, ce_len);
+	hci_dev_unlock(hdev);
+	status = mgmt_status(err);
+
+complete:
+	return mgmt_cmd_complete(sk, hdev->id, MGMT_OP_LOAD_CONN_EVENT_LEN,
+				 status, &rp, sizeof(rp));
 }
 
 static int set_external_config(struct sock *sk, struct hci_dev *hdev,
@@ -10058,6 +10092,7 @@ static const struct hci_mgmt_handler mgmt_handlers[] = {
 	{ mgmt_hci_cmd_sync,       MGMT_HCI_CMD_SYNC_SIZE, HCI_MGMT_VAR_LEN },
 	{ load_conn_subrate,       MGMT_LOAD_CONN_SUBRATE_SIZE,
 						HCI_MGMT_VAR_LEN },
+	{ load_conn_event_len,     MGMT_LOAD_CONN_EVENT_LEN_SIZE },
 };
 
 void mgmt_index_added(struct hci_dev *hdev)

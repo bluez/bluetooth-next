@@ -515,6 +515,7 @@ static int le_conn_update_sync(struct hci_dev *hdev, void *data)
 	struct hci_conn *conn = d->conn;
 	struct hci_conn_params *params;
 	struct hci_cp_le_conn_update cp;
+	struct hci_ce_len ce_len;
 	u16 timeout;
 	u8 store_hint;
 	int err;
@@ -536,8 +537,9 @@ static int le_conn_update_sync(struct hci_dev *hdev, void *data)
 	cp.conn_interval_max	= cpu_to_le16(d->max);
 	cp.conn_latency		= cpu_to_le16(d->latency);
 	cp.supervision_timeout	= cpu_to_le16(d->to_multiplier);
-	cp.min_ce_len		= cpu_to_le16(0x0000);
-	cp.max_ce_len		= cpu_to_le16(0x0000);
+	ce_len = hci_conn_get_ce_len(conn);
+	cp.min_ce_len		= ce_len.min;
+	cp.max_ce_len		= ce_len.max;
 	timeout			= conn->conn_timeout;
 
 	hci_dev_unlock(hdev);

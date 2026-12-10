@@ -584,6 +584,7 @@ struct hci_dev {
 	struct list_head	le_accept_list;
 	struct list_head	le_resolv_list;
 	struct list_head	le_conn_params;
+	struct list_head	le_ce_lengths;
 	struct list_head	pend_le_conns;
 	struct list_head	pend_le_reports;
 	struct list_head	blocked_keys;
@@ -871,6 +872,11 @@ struct hci_chan {
 	struct sk_buff_head data_q;
 	unsigned int	sent;
 	__u8		state;
+};
+
+struct hci_ce_len {
+	__le16 min;
+	__le16 max;
 };
 
 struct hci_conn_params {
@@ -1947,6 +1953,12 @@ int hci_bdaddr_list_del(struct list_head *list, bdaddr_t *bdaddr, u8 type);
 int hci_bdaddr_list_del_with_irk(struct list_head *list, bdaddr_t *bdaddr,
 				 u8 type);
 void hci_bdaddr_list_clear(struct list_head *list);
+
+struct hci_ce_len hci_conn_get_ce_len(struct hci_conn *conn);
+int hci_ce_len_set(struct hci_dev *hdev, bdaddr_t *addr, u8 addr_type,
+		   struct hci_ce_len len);
+bool hci_ce_len_del(struct hci_dev *hdev, bdaddr_t *addr, u8 addr_type);
+void hci_ce_len_clear(struct hci_dev *hdev);
 
 struct hci_conn_params *hci_conn_params_lookup(struct hci_dev *hdev,
 					       bdaddr_t *addr, u8 addr_type);
