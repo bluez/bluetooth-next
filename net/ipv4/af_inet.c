@@ -433,12 +433,11 @@ int inet_release(struct socket *sock)
 		 * is complete.  Otherwise we return immediately. The
 		 * actually closing is done the same either way.
 		 *
-		 * If the close is due to the process exiting, we never
-		 * linger..
+		 * If the close is due to the process exiting or if it
+		 * comes from a kernel thread, we never linger.
 		 */
 		timeout = 0;
-		if (sock_flag(sk, SOCK_LINGER) &&
-		    !(current->flags & PF_EXITING))
+		if (sock_flag(sk, SOCK_LINGER) && sock_close_has_waiter())
 			timeout = sk->sk_lingertime;
 		sk->sk_prot->close(sk, timeout);
 		sock->sk = NULL;

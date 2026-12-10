@@ -1437,7 +1437,7 @@ static bool virtio_transport_close(struct vsock_sock *vsk)
 	if ((sk->sk_shutdown & SHUTDOWN_MASK) != SHUTDOWN_MASK)
 		(void)virtio_transport_shutdown(vsk, SHUTDOWN_MASK);
 
-	if (!(current->flags & PF_EXITING))
+	if (sock_close_has_waiter())
 		vsock_linger(sk);
 
 	if (sock_flag(sk, SOCK_DONE)) {

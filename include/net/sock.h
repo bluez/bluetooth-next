@@ -2767,6 +2767,16 @@ static inline int sock_intr_errno(long timeo)
 	return timeo == MAX_SCHEDULE_TIMEOUT ? -ERESTARTSYS : -EINTR;
 }
 
+/*
+ * A close may wait for the peer on behalf of the task that closes the
+ * socket, e.g. for SO_LINGER. Nobody waits for the close when it comes
+ * from a kernel thread or from an exiting task.
+ */
+static inline bool sock_close_has_waiter(void)
+{
+	return !(current->flags & (PF_KTHREAD | PF_EXITING));
+}
+
 struct sock_skb_cb {
 	u32 dropcount;
 };

@@ -1387,7 +1387,7 @@ static int sco_sock_shutdown(struct socket *sock, int how)
 		__sco_sock_close(sk);
 
 		if (sock_flag(sk, SOCK_LINGER) && sk->sk_lingertime &&
-		    !(current->flags & PF_EXITING))
+		    sock_close_has_waiter())
 			err = bt_sock_wait_state(sk, BT_CLOSED,
 						 sk->sk_lingertime);
 	}
@@ -1411,7 +1411,7 @@ static int sco_sock_release(struct socket *sock)
 	sco_sock_close(sk);
 
 	if (sock_flag(sk, SOCK_LINGER) && READ_ONCE(sk->sk_lingertime) &&
-	    !(current->flags & PF_EXITING)) {
+	    sock_close_has_waiter()) {
 		lock_sock(sk);
 		err = bt_sock_wait_state(sk, BT_CLOSED, sk->sk_lingertime);
 		release_sock(sk);
