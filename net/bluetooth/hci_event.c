@@ -3608,6 +3608,7 @@ static void hci_disconn_complete_evt(struct hci_dev *hdev, void *data,
 	}
 
 	conn->state = BT_CLOSED;
+	hci_le_conn_update_cancel(hdev, ev->handle);
 
 	/* Only peek at the flag here: hci_conn_del() (via hci_conn_unlink())
 	 * still needs it set to know whether to report the security level
@@ -4901,7 +4902,9 @@ static void hci_cmd_complete_evt(struct hci_dev *hdev, void *data,
 	hci_req_cmd_complete(hdev, *opcode, *status, req_complete,
 			     req_complete_skb);
 
-	if (hci_dev_test_flag(hdev, HCI_CMD_PENDING)) {
+	/* A matched request stays pending across other commands */
+	if (hci_dev_test_flag(hdev, HCI_CMD_PENDING) &&
+	    !READ_ONCE(hdev->req_match)) {
 		bt_dev_err(hdev,
 			   "unexpected event for opcode 0x%4.4x", *opcode);
 		return;
@@ -5027,7 +5030,8 @@ static void hci_cmd_status_evt(struct hci_dev *hdev, void *data,
 	if (ev->status || (hdev->req_skb && !hci_skb_event(hdev->req_skb))) {
 		hci_req_cmd_complete(hdev, *opcode, ev->status, req_complete,
 				     req_complete_skb);
-		if (hci_dev_test_flag(hdev, HCI_CMD_PENDING)) {
+		if (hci_dev_test_flag(hdev, HCI_CMD_PENDING) &&
+		    !READ_ONCE(hdev->req_match)) {
 			bt_dev_err(hdev, "unexpected event for opcode 0x%4.4x",
 				   *opcode);
 			return;
@@ -6576,6 +6580,16 @@ static void le_conn_complete_evt(struct hci_dev *hdev, u8 status,
 	conn->le_supv_timeout = supervision_timeout;
 	le_conn_update_rate(hdev, conn);
 
+	/* Covers accept list connections, and hints changed while an RPA
+	 * kept MGMT from finding the pending connection.
+	 */
+	if (conn->role == HCI_ROLE_MASTER) {
+		params = hci_conn_params_lookup(hdev, &conn->dst,
+						conn->dst_type);
+		conn->le_min_ce_len = params ? params->min_ce_len : 0;
+		conn->le_max_ce_len = params ? params->max_ce_len : 0;
+	}
+
 	hci_debugfs_create_conn(conn);
 	hci_conn_add_sysfs(conn);
 
@@ -6605,8 +6619,12 @@ static void le_conn_complete_evt(struct hci_dev *hdev, u8 status,
 
 			switch (params->auto_connect) {
 			case HCI_AUTO_CONN_EXPLICIT:
-				hci_conn_params_del(hdev, &conn->dst,
-						    conn->dst_type);
+				if (hci_conn_params_has_ce_len(params))
+					params->auto_connect =
+						HCI_AUTO_CONN_DISABLED;
+				else
+					hci_conn_params_del(hdev, &conn->dst,
+							    conn->dst_type);
 				break;
 			case HCI_AUTO_CONN_REPORT:
 				hci_pend_le_list_add(params,
@@ -7671,8 +7689,8 @@ static void hci_le_remote_conn_param_req_evt(struct hci_dev *hdev, void *data,
 	cp.interval_max = ev->interval_max;
 	cp.latency = ev->latency;
 	cp.timeout = ev->timeout;
-	cp.min_ce_len = 0;
-	cp.max_ce_len = 0;
+	cp.min_ce_len = hcon->le_min_ce_len;
+	cp.max_ce_len = hcon->le_max_ce_len;
 
 	hci_send_cmd(hdev, HCI_OP_LE_CONN_PARAM_REQ_REPLY, sizeof(cp), &cp);
 
@@ -8517,17 +8535,30 @@ static void hci_le_meta_evt(struct hci_dev *hdev, void *data,
 {
 	struct hci_ev_le_meta *ev = data;
 	const struct hci_le_ev *subev;
+	struct sk_buff *cmd;
+	hci_req_match_t match;
+	u8 result = 0;
 
 	bt_dev_dbg(hdev, "subevent 0x%2.2x", ev->subevent);
 
-	/* Only match event if command OGF is for LE */
-	if (hdev->req_skb &&
-	   (hci_opcode_ogf(hci_skb_opcode(hdev->req_skb)) == 0x08 ||
-	    hci_skb_opcode(hdev->req_skb) == HCI_OP_NOP) &&
-	    hci_skb_event(hdev->req_skb) == ev->subevent) {
-		*opcode = hci_skb_opcode(hdev->req_skb);
-		hci_req_cmd_complete(hdev, *opcode, 0x00, req_complete,
-				     req_complete_skb);
+	/* Avoid taking hdev->lock for reports with no pending command. */
+	if (READ_ONCE(hdev->req_skb)) {
+		hci_dev_lock(hdev);
+		cmd = hdev->req_skb;
+		if (cmd && (hci_opcode_ogf(hci_skb_opcode(cmd)) == 0x08 ||
+			    hci_skb_opcode(cmd) == HCI_OP_NOP) &&
+		    hci_skb_event(cmd) == ev->subevent) {
+			match = hdev->req_match;
+			if (!match ||
+			    (READ_ONCE(hdev->req_status) == HCI_REQ_PEND &&
+			     match(cmd, skb, &result))) {
+				*opcode = hci_skb_opcode(cmd);
+				*status = result;
+				hci_req_cmd_complete(hdev, *opcode, result, req_complete,
+						     req_complete_skb);
+			}
+		}
+		hci_dev_unlock(hdev);
 	}
 
 	subev = &hci_le_ev_table[ev->subevent];

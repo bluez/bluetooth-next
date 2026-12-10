@@ -2485,6 +2485,9 @@ void hci_conn_params_clear_disabled(struct hci_dev *hdev)
 		if (params->auto_connect != HCI_AUTO_CONN_DISABLED)
 			continue;
 
+		if (hci_conn_params_has_ce_len(params))
+			continue;
+
 		/* If trying to establish one time connection to disabled
 		 * device, leave the params, but mark them as just once.
 		 */
@@ -4231,6 +4234,15 @@ void hci_req_cmd_complete(struct hci_dev *hdev, u16 opcode, u8 status,
 
 		return;
 	}
+
+	/* A matched request waits for its own event: the Command Complete or
+	 * Status of another command must neither finish it nor stop tracking.
+	 */
+	skb = hdev->req_skb;
+	if (READ_ONCE(hdev->req_match) && skb &&
+	    bt_cb(skb)->hci.req_flags & HCI_REQ_SKB &&
+	    hci_skb_opcode(skb) != opcode)
+		return;
 
 	/* If we reach this point this event matches the last command sent */
 	hci_dev_clear_flag(hdev, HCI_CMD_PENDING);

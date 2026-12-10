@@ -130,6 +130,7 @@ static const u16 mgmt_commands[] = {
 	MGMT_OP_MESH_SEND,
 	MGMT_OP_MESH_SEND_CANCEL,
 	MGMT_OP_HCI_CMD_SYNC,
+	MGMT_OP_LOAD_CONN_EVENT_LEN,
 };
 
 static const u16 mgmt_events[] = {
@@ -8590,6 +8591,199 @@ static int load_conn_subrate(struct sock *sk, struct hci_dev *hdev, void *data,
 				 NULL, 0);
 }
 
+static int conn_event_len_sync(struct hci_dev *hdev, void *data)
+{
+	struct mgmt_pending_cmd *cmd = data;
+	struct mgmt_cp_load_conn_event_len *param = cmd->param;
+	struct hci_conn *conn = cmd->user_data;
+	struct hci_cp_le_conn_update cp = {};
+	u32 timeout;
+
+	hci_dev_lock(hdev);
+	if (!hci_conn_valid(hdev, conn) ||
+	    (conn->state != BT_CONNECTED && conn->state != BT_CONFIG)) {
+		hci_dev_unlock(hdev);
+		return -ENOTCONN;
+	}
+
+	/* A legacy update would replace non-legacy rate parameters. */
+	if (conn->le_subrate > 1 ||
+	    (conn->le_rate_interval &&
+	     (conn->le_rate_interval != conn->le_conn_interval * 10 ||
+	      conn->le_rate_latency != conn->le_conn_latency ||
+	      conn->le_rate_supv_timeout != conn->le_supv_timeout))) {
+		hci_dev_unlock(hdev);
+		return -EOPNOTSUPP;
+	}
+
+	cp.handle = cpu_to_le16(conn->handle);
+	cp.conn_interval_min = cpu_to_le16(conn->le_conn_interval);
+	cp.conn_interval_max = cp.conn_interval_min;
+	cp.conn_latency = cpu_to_le16(conn->le_conn_latency);
+	cp.supervision_timeout = cpu_to_le16(conn->le_supv_timeout);
+	cp.min_ce_len = param->min_ce_len;
+	cp.max_ce_len = param->max_ce_len;
+	timeout = conn->conn_timeout ?: HCI_LE_CONN_TIMEOUT;
+	hci_dev_unlock(hdev);
+
+	return hci_le_conn_update_wait_sync(hdev, &cp, timeout);
+}
+
+/* Caller holds hdev->lock. Clearing an unknown peer is a no-op. */
+static int conn_event_len_commit(struct hci_dev *hdev, struct hci_conn *conn,
+				 struct mgmt_cp_load_conn_event_len *cp, u8 type)
+{
+	struct hci_conn_params *params;
+
+	if (conn && hci_conn_valid(hdev, conn)) {
+		conn->le_min_ce_len = cp->min_ce_len;
+		conn->le_max_ce_len = cp->max_ce_len;
+	}
+
+	params = hci_conn_params_lookup(hdev, &cp->addr.bdaddr, type);
+	if (!params) {
+		if (!cp->min_ce_len && !cp->max_ce_len)
+			return 0;
+		params = hci_conn_params_add(hdev, &cp->addr.bdaddr, type);
+		if (!params)
+			return -ENOMEM;
+	}
+
+	params->min_ce_len = cp->min_ce_len;
+	params->max_ce_len = cp->max_ce_len;
+	return 0;
+}
+
+static u8 conn_event_len_status(int err)
+{
+	switch (err) {
+	case -ETIMEDOUT:
+		return MGMT_STATUS_TIMEOUT;
+	case -ENOTCONN:
+		return MGMT_STATUS_NOT_CONNECTED;
+	default:
+		return mgmt_status(err);
+	}
+}
+
+static void conn_event_len_complete(struct hci_dev *hdev, void *data, int err)
+{
+	struct mgmt_pending_cmd *cmd = data;
+	struct mgmt_cp_load_conn_event_len *cp = cmd->param;
+	struct hci_conn *conn = cmd->user_data;
+
+	if (!err) {
+		hci_dev_lock(hdev);
+		/* Once the link is going away a newer command may already
+		 * have stored its values directly: do not overwrite them.
+		 */
+		if (!hci_conn_valid(hdev, conn) ||
+		    (conn->state != BT_CONNECTED && conn->state != BT_CONFIG))
+			err = -ENOTCONN;
+		else
+			err = conn_event_len_commit(hdev, conn, cp,
+						    le_addr_type(cp->addr.type));
+		hci_dev_unlock(hdev);
+	}
+
+	mgmt_cmd_complete(cmd->sk, hdev->id, cmd->opcode,
+			  conn_event_len_status(err), NULL, 0);
+	hci_conn_put(conn);
+	mgmt_pending_free(cmd);
+}
+
+/* A connection attempt toward a peer with an IRK is tracked under the cached
+ * RPA, so look for that one too. Caller holds hdev->lock.
+ */
+static struct hci_conn *conn_event_len_lookup(struct hci_dev *hdev,
+					      bdaddr_t *bdaddr, u8 type)
+{
+	struct smp_irk *irk;
+	bdaddr_t rpa;
+
+	rcu_read_lock();
+	irk = hci_find_irk_by_addr(hdev, bdaddr, type);
+	bacpy(&rpa, irk ? &irk->rpa : BDADDR_ANY);
+	rcu_read_unlock();
+
+	if (bacmp(&rpa, BDADDR_ANY)) {
+		struct hci_conn *conn;
+
+		conn = hci_conn_hash_lookup_le(hdev, &rpa, ADDR_LE_DEV_RANDOM);
+		if (conn)
+			return conn;
+	}
+
+	return hci_conn_hash_lookup_le(hdev, bdaddr, type);
+}
+
+static int load_conn_event_len(struct sock *sk, struct hci_dev *hdev,
+			       void *data, u16 len)
+{
+	struct mgmt_cp_load_conn_event_len *cp = data;
+	struct hci_conn *conn;
+	u8 status;
+	u8 type;
+
+	if (!lmp_le_capable(hdev))
+		return mgmt_cmd_status(sk, hdev->id, MGMT_OP_LOAD_CONN_EVENT_LEN,
+				       MGMT_STATUS_NOT_SUPPORTED);
+
+	if (cp->addr.type != BDADDR_LE_PUBLIC && cp->addr.type != BDADDR_LE_RANDOM)
+		goto invalid;
+	type = le_addr_type(cp->addr.type);
+
+	if (!bacmp(&cp->addr.bdaddr, BDADDR_ANY) ||
+	    !hci_is_identity_address(&cp->addr.bdaddr, type) ||
+	    le16_to_cpu(cp->min_ce_len) > le16_to_cpu(cp->max_ce_len))
+		goto invalid;
+
+	hci_dev_lock(hdev);
+	conn = conn_event_len_lookup(hdev, &cp->addr.bdaddr, type);
+	if (conn && conn->role == HCI_ROLE_MASTER && conn->state == BT_CONNECT) {
+		status = MGMT_STATUS_BUSY;
+		goto done;
+	}
+
+	if (conn && conn->role == HCI_ROLE_MASTER &&
+	    (conn->state == BT_CONFIG || conn->state == BT_CONNECTED)) {
+		struct mgmt_pending_cmd *cmd;
+		int err;
+
+		cmd = mgmt_pending_new(sk, MGMT_OP_LOAD_CONN_EVENT_LEN, hdev,
+				       data, len);
+		if (!cmd) {
+			status = MGMT_STATUS_NO_RESOURCES;
+			goto done;
+		}
+
+		cmd->user_data = hci_conn_get(conn);
+		err = hci_cmd_sync_queue(hdev, conn_event_len_sync, cmd,
+					 conn_event_len_complete);
+		if (err) {
+			hci_conn_put(conn);
+			mgmt_pending_free(cmd);
+			status = mgmt_status(err);
+			goto done;
+		}
+
+		hci_dev_unlock(hdev);
+		return 0;
+	}
+
+	status = conn_event_len_commit(hdev, NULL, cp, type) ?
+		 MGMT_STATUS_NO_RESOURCES : MGMT_STATUS_SUCCESS;
+
+done:
+	hci_dev_unlock(hdev);
+	return mgmt_cmd_complete(sk, hdev->id, MGMT_OP_LOAD_CONN_EVENT_LEN,
+				 status, NULL, 0);
+
+invalid:
+	return mgmt_cmd_status(sk, hdev->id, MGMT_OP_LOAD_CONN_EVENT_LEN,
+			       MGMT_STATUS_INVALID_PARAMS);
+}
+
 static int set_external_config(struct sock *sk, struct hci_dev *hdev,
 			       void *data, u16 len)
 {
@@ -10058,6 +10252,7 @@ static const struct hci_mgmt_handler mgmt_handlers[] = {
 	{ mgmt_hci_cmd_sync,       MGMT_HCI_CMD_SYNC_SIZE, HCI_MGMT_VAR_LEN },
 	{ load_conn_subrate,       MGMT_LOAD_CONN_SUBRATE_SIZE,
 						HCI_MGMT_VAR_LEN },
+	{ load_conn_event_len,     MGMT_LOAD_CONN_EVENT_LEN_SIZE },
 };
 
 void mgmt_index_added(struct hci_dev *hdev)

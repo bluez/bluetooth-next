@@ -37,6 +37,16 @@ struct hci_cmd_sync_work_entry {
 };
 
 struct adv_info;
+struct hci_cp_le_conn_update;
+
+/* Wait for LE Connection Update Complete for cp->handle. The caller must
+ * hold hdev->req_lock and pass a positive timeout in jiffies.
+ * Returns 0, a negative errno, or a positive HCI status.
+ */
+int hci_le_conn_update_wait_sync(struct hci_dev *hdev,
+				 const struct hci_cp_le_conn_update *cp,
+				 u32 timeout);
+void hci_le_conn_update_cancel(struct hci_dev *hdev, __le16 handle);
 
 struct sk_buff *hci_cmd_sync_alloc(struct hci_dev *hdev, u16 opcode, u32 plen,
 				   const void *param, struct sock *sk);
