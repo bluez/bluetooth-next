@@ -417,6 +417,8 @@ struct hci_dev {
 	__u16		le_conn_max_interval;
 	__u16		le_conn_latency;
 	__u16		le_supv_timeout;
+	__u16		le_conn_min_ce_len;
+	__u16		le_conn_max_ce_len;
 	__u16		le_min_rate_interval;
 	__u16		le_def_tx_len;
 	__u16		le_def_tx_time;
@@ -2682,6 +2684,8 @@ void mgmt_conn_subrate_notify(struct hci_dev *hdev, struct hci_conn *conn,
 			      u8 status);
 
 int hci_abort_conn(struct hci_conn *conn, u8 reason);
+void hci_le_conn_ce_len(struct hci_dev *hdev, __le16 *min_ce_len,
+			__le16 *max_ce_len);
 void hci_le_conn_update(struct hci_conn *conn, u16 min, u16 max, u16 latency,
 		      u16 to_multiplier);
 

@@ -501,6 +501,20 @@ bool hci_setup_sync(struct hci_conn *conn, __u16 handle)
 	return hci_setup_sync_conn(conn, handle);
 }
 
+/* Minimum and maximum CE length for the LE connection parameters sent by the
+ * host. The two values are set separately through mgmt, so read each once
+ * and never return a maximum below the minimum.
+ */
+void hci_le_conn_ce_len(struct hci_dev *hdev, __le16 *min_ce_len,
+			__le16 *max_ce_len)
+{
+	u16 min_ce = READ_ONCE(hdev->le_conn_min_ce_len);
+	u16 max_ce = READ_ONCE(hdev->le_conn_max_ce_len);
+
+	*min_ce_len = cpu_to_le16(min_ce);
+	*max_ce_len = cpu_to_le16(max(min_ce, max_ce));
+}
+
 struct le_conn_update_data {
 	struct hci_conn *conn;
 	u16	min;
@@ -536,8 +550,7 @@ static int le_conn_update_sync(struct hci_dev *hdev, void *data)
 	cp.conn_interval_max	= cpu_to_le16(d->max);
 	cp.conn_latency		= cpu_to_le16(d->latency);
 	cp.supervision_timeout	= cpu_to_le16(d->to_multiplier);
-	cp.min_ce_len		= cpu_to_le16(0x0000);
-	cp.max_ce_len		= cpu_to_le16(0x0000);
+	hci_le_conn_ce_len(hdev, &cp.min_ce_len, &cp.max_ce_len);
 	timeout			= conn->conn_timeout;
 
 	hci_dev_unlock(hdev);

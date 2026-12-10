@@ -95,6 +95,8 @@ int read_def_system_config(struct sock *sk, struct hci_dev *hdev, void *data,
 		HDEV_PARAM_U8(hdt_def_format);
 		HDEV_PARAM_U16(hdt_def_rates);
 		HDEV_PARAM_U8(eks_oppt);
+		HDEV_PARAM_U16(le_conn_min_ce_len);
+		HDEV_PARAM_U16(le_conn_max_ce_len);
 	} __packed rp = {
 		TLV_SET_U16(0x0000, def_page_scan_type),
 		TLV_SET_U16(0x0001, def_page_scan_int),
@@ -133,6 +135,8 @@ int read_def_system_config(struct sock *sk, struct hci_dev *hdev, void *data,
 		TLV_SET_U8(0x0022, hdt_def_format),
 		TLV_SET_U16(0x0023, hdt_def_rates),
 		TLV_SET_U8(0x0024, eks_oppt),
+		TLV_SET_U16(0x0025, le_conn_min_ce_len),
+		TLV_SET_U16(0x0026, le_conn_max_ce_len),
 	};
 
 	bt_dev_dbg(hdev, "sock %p", sk);
@@ -241,6 +245,8 @@ int set_def_system_config(struct sock *sk, struct hci_dev *hdev, void *data,
 		case 0x001d:
 		case 0x001e:
 		case 0x0023:
+		case 0x0025:
+		case 0x0026:
 			exp_type_len = sizeof(u16);
 			break;
 		case 0x001f:
@@ -443,6 +449,14 @@ int set_def_system_config(struct sock *sk, struct hci_dev *hdev, void *data,
 			break;
 		case 0x0024:
 			hdev->eks_oppt = !!TLV_GET_U8(buffer);
+			break;
+		case 0x0025:
+			WRITE_ONCE(hdev->le_conn_min_ce_len,
+				   TLV_GET_LE16(buffer));
+			break;
+		case 0x0026:
+			WRITE_ONCE(hdev->le_conn_max_ce_len,
+				   TLV_GET_LE16(buffer));
 			break;
 		default:
 			bt_dev_warn(hdev, "unsupported parameter %u", type);
