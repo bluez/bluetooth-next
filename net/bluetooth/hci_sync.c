@@ -7604,6 +7604,9 @@ static int hci_le_create_conn_sync(struct hci_dev *hdev, void *data)
 {
 	struct hci_cp_le_create_conn cp;
 	struct hci_conn_params *params;
+	struct smp_irk *irk;
+	bdaddr_t addr;
+	u8 addr_type;
 	u8 own_addr_type;
 	int err;
 	struct hci_conn *conn = data;
@@ -7646,7 +7649,22 @@ static int hci_le_create_conn_sync(struct hci_dev *hdev, void *data)
 
 	hci_dev_lock(hdev);
 
-	params = hci_conn_params_lookup(hdev, &conn->dst, conn->dst_type);
+	/* conn->dst may hold the peer's RPA, but connection parameters are
+	 * stored under its identity address. SMP can free the IRK without
+	 * hdev->lock, so copy the identity out under RCU.
+	 */
+	bacpy(&addr, &conn->dst);
+	addr_type = conn->dst_type;
+
+	rcu_read_lock();
+	irk = hci_get_irk(hdev, &conn->dst, conn->dst_type);
+	if (irk) {
+		bacpy(&addr, &irk->bdaddr);
+		addr_type = irk->addr_type;
+	}
+	rcu_read_unlock();
+
+	params = hci_conn_params_lookup(hdev, &addr, addr_type);
 	if (params) {
 		conn->le_conn_min_interval = params->conn_min_interval;
 		conn->le_conn_max_interval = params->conn_max_interval;
