@@ -86,6 +86,16 @@ void hci_cmd_sync_cancel_entry(struct hci_dev *hdev,
 bool hci_cmd_sync_dequeue(struct hci_dev *hdev, hci_cmd_sync_work_func_t func,
 			  void *data, hci_cmd_sync_work_destroy_t destroy);
 
+/* The command did not get through: the device is going away, power off or
+ * suspend cancelled it, the wait was interrupted or the controller did not
+ * answer. The operation is aborted.
+ */
+static inline bool hci_cmd_sync_lost(int err)
+{
+	return err == -ENODEV || err == -EHOSTDOWN || err == -EINTR ||
+	       err == -ETIMEDOUT;
+}
+
 int hci_update_eir_sync(struct hci_dev *hdev);
 int hci_update_class_sync(struct hci_dev *hdev);
 
@@ -117,7 +127,10 @@ int hci_start_per_adv_sync(struct hci_dev *hdev, u8 instance, u8 sid,
 			   u8 data_len, u8 *data, u32 flags, u16 min_interval,
 			   u16 max_interval, u16 sync_interval);
 
+int hci_remove_per_adv_instances_sync(struct hci_dev *hdev);
 int hci_disable_per_advertising_sync(struct hci_dev *hdev, u8 instance);
+int hci_set_per_adv_instance_params_sync(struct hci_dev *hdev, u8 instance);
+int hci_enable_per_adv_instance_sync(struct hci_dev *hdev, u8 instance);
 
 int hci_remove_advertising_sync(struct hci_dev *hdev, struct sock *sk,
 				u8 instance, bool force);
