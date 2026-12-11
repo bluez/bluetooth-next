@@ -6943,6 +6943,8 @@ static struct hci_conn *check_pending_le_conn(struct hci_dev *hdev,
 
 		if (!params->explicit_connect)
 			params->conn = hci_conn_get(conn);
+		else
+			hci_conn_drop(conn);
 
 		return conn;
 	}

@@ -1606,9 +1606,10 @@ struct hci_conn *hci_connect_le(struct hci_dev *hdev, bdaddr_t *dst,
 		conn = hci_conn_add_unset(hdev, LE_LINK, dst, dst_type, role);
 		if (IS_ERR(conn))
 			return conn;
-		hci_conn_hold(conn);
 		conn->pending_sec_level = sec_level;
 	}
+
+	hci_conn_hold(conn);
 
 	/* Do not report the security level here: conn->dst may still hold
 	 * the peer's RPA instead of its identity address, and the connection
