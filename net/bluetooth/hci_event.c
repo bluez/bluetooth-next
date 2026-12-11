@@ -4152,10 +4152,8 @@ unlock:
 	hci_dev_unlock(hdev);
 }
 
-static inline void handle_cmd_cnt_and_timer(struct hci_dev *hdev, u8 ncmd)
+static void handle_cmd_cnt(struct hci_dev *hdev, u8 ncmd)
 {
-	cancel_delayed_work(&hdev->cmd_timer);
-
 	rcu_read_lock();
 	if (!test_bit(HCI_RESET, &hdev->flags)) {
 		if (ncmd) {
@@ -4168,6 +4166,27 @@ static inline void handle_cmd_cnt_and_timer(struct hci_dev *hdev, u8 ncmd)
 		}
 	}
 	rcu_read_unlock();
+}
+
+static void handle_cmd_cnt_and_timer(struct hci_dev *hdev, u8 ncmd)
+{
+	cancel_delayed_work(&hdev->cmd_timer);
+	handle_cmd_cnt(hdev, ncmd);
+}
+
+static void hci_cmd_credit_evt(struct hci_dev *hdev, u8 ncmd)
+{
+	if (test_bit(HCI_RESET, &hdev->flags) ||
+	    hci_dev_test_flag(hdev, HCI_CMD_DRAIN_WORKQUEUE) ||
+	    delayed_work_pending(&hdev->cmd_timer))
+		return;
+
+	if (!ncmd)
+		atomic_set(&hdev->cmd_cnt, 0);
+	handle_cmd_cnt(hdev, ncmd);
+
+	if (ncmd && !skb_queue_empty(&hdev->cmd_q))
+		queue_work(hdev->workqueue, &hdev->cmd_work);
 }
 
 static u8 hci_cc_le_read_def_data_len_v2(struct hci_dev *hdev, void *data,
@@ -4871,6 +4890,11 @@ static void hci_cmd_complete_evt(struct hci_dev *hdev, void *data,
 
 	bt_dev_dbg(hdev, "opcode 0x%4.4x", *opcode);
 
+	if (*opcode == HCI_OP_NOP) {
+		hci_cmd_credit_evt(hdev, ev->ncmd);
+		return;
+	}
+
 	for (i = 0; i < ARRAY_SIZE(hci_cc_table); i++) {
 		if (hci_cc_table[i].op == *opcode) {
 			*status = hci_cc_func(hdev, &hci_cc_table[i], skb);
@@ -5008,6 +5032,11 @@ static void hci_cmd_status_evt(struct hci_dev *hdev, void *data,
 	*status = ev->status;
 
 	bt_dev_dbg(hdev, "opcode 0x%4.4x", *opcode);
+
+	if (*opcode == HCI_OP_NOP) {
+		hci_cmd_credit_evt(hdev, ev->ncmd);
+		return;
+	}
 
 	for (i = 0; i < ARRAY_SIZE(hci_cs_table); i++) {
 		if (hci_cs_table[i].op == *opcode) {
@@ -7614,6 +7643,7 @@ static void hci_le_remote_conn_param_req_evt(struct hci_dev *hdev, void *data,
 {
 	struct hci_ev_le_remote_conn_param_req *ev = data;
 	struct hci_cp_le_conn_param_req_reply cp;
+	struct hci_ce_len ce_len;
 	struct hci_conn *hcon;
 	u16 handle, min, max, latency, timeout;
 
@@ -7671,8 +7701,9 @@ static void hci_le_remote_conn_param_req_evt(struct hci_dev *hdev, void *data,
 	cp.interval_max = ev->interval_max;
 	cp.latency = ev->latency;
 	cp.timeout = ev->timeout;
-	cp.min_ce_len = 0;
-	cp.max_ce_len = 0;
+	ce_len = hci_conn_get_ce_len(hcon);
+	cp.min_ce_len = ce_len.min;
+	cp.max_ce_len = ce_len.max;
 
 	hci_send_cmd(hdev, HCI_OP_LE_CONN_PARAM_REQ_REPLY, sizeof(cp), &cp);
 
@@ -8835,6 +8866,26 @@ static void hci_event_func(struct hci_dev *hdev, u8 event, struct sk_buff *skb,
 		ev->func(hdev, data, skb);
 }
 
+static bool hci_is_cmd_credit_evt(struct sk_buff *skb, u8 event)
+{
+	unsigned int offset = HCI_EVENT_HDR_SIZE;
+	__le16 opcode;
+
+	switch (event) {
+	case HCI_EV_CMD_COMPLETE:
+		offset += offsetof(struct hci_ev_cmd_complete, opcode);
+		break;
+	case HCI_EV_CMD_STATUS:
+		offset += offsetof(struct hci_ev_cmd_status, opcode);
+		break;
+	default:
+		return false;
+	}
+
+	return !skb_copy_bits(skb, offset, &opcode, sizeof(opcode)) &&
+	       opcode == cpu_to_le16(HCI_OP_NOP);
+}
+
 void hci_event_packet(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct hci_event_hdr *hdr = (void *) skb->data;
@@ -8864,7 +8915,8 @@ void hci_event_packet(struct hci_dev *hdev, struct sk_buff *skb)
 	/* Only match event if command OGF is not for LE */
 	if (hdev->req_skb &&
 	    hci_opcode_ogf(hci_skb_opcode(hdev->req_skb)) != 0x08 &&
-	    hci_skb_event(hdev->req_skb) == event) {
+	    hci_skb_event(hdev->req_skb) == event &&
+	    !hci_is_cmd_credit_evt(skb, event)) {
 		hci_req_cmd_complete(hdev, hci_skb_opcode(hdev->req_skb),
 				     status, &req_complete, &req_complete_skb);
 		req_evt = event;

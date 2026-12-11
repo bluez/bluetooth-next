@@ -2500,6 +2500,100 @@ void hci_conn_params_clear_disabled(struct hci_dev *hdev)
 }
 
 /* This function requires the caller holds hdev->lock */
+struct hci_peer_ce_len {
+	struct list_head list;
+	bdaddr_t addr;
+	u8 addr_type;
+	struct hci_ce_len len;
+};
+
+static struct hci_peer_ce_len *hci_ce_len_lookup(struct hci_dev *hdev,
+						 bdaddr_t *addr, u8 addr_type)
+{
+	struct hci_peer_ce_len *peer;
+
+	lockdep_assert_held(&hdev->lock);
+	list_for_each_entry(peer, &hdev->le_ce_lengths, list) {
+		if (peer->addr_type == addr_type && !bacmp(&peer->addr, addr))
+			return peer;
+	}
+
+	return NULL;
+}
+
+struct hci_ce_len hci_conn_get_ce_len(struct hci_conn *conn)
+{
+	struct hci_dev *hdev = conn->hdev;
+	struct hci_peer_ce_len *peer;
+	struct hci_ce_len len = {};
+	struct smp_irk *irk;
+
+	lockdep_assert_held(&hdev->lock);
+	if (conn->role != HCI_ROLE_MASTER || list_empty(&hdev->le_ce_lengths))
+		return len;
+
+	peer = hci_ce_len_lookup(hdev, &conn->dst, conn->dst_type);
+	if (peer)
+		return peer->len;
+
+	rcu_read_lock();
+	irk = hci_get_irk(hdev, &conn->dst, conn->dst_type);
+	if (irk)
+		peer = hci_ce_len_lookup(hdev, &irk->bdaddr, irk->addr_type);
+	if (peer)
+		len = peer->len;
+	rcu_read_unlock();
+
+	return len;
+}
+
+int hci_ce_len_set(struct hci_dev *hdev, bdaddr_t *addr, u8 addr_type,
+		   struct hci_ce_len len)
+{
+	struct hci_peer_ce_len *peer;
+
+	if (!len.min && !len.max) {
+		hci_ce_len_del(hdev, addr, addr_type);
+		return 0;
+	}
+
+	peer = hci_ce_len_lookup(hdev, addr, addr_type);
+	if (!peer) {
+		peer = kmalloc_obj(*peer);
+		if (!peer)
+			return -ENOMEM;
+		bacpy(&peer->addr, addr);
+		peer->addr_type = addr_type;
+		list_add_tail(&peer->list, &hdev->le_ce_lengths);
+	}
+	peer->len = len;
+
+	return 0;
+}
+
+bool hci_ce_len_del(struct hci_dev *hdev, bdaddr_t *addr, u8 addr_type)
+{
+	struct hci_peer_ce_len *peer = hci_ce_len_lookup(hdev, addr, addr_type);
+
+	if (!peer)
+		return false;
+
+	list_del(&peer->list);
+	kfree(peer);
+	return true;
+}
+
+void hci_ce_len_clear(struct hci_dev *hdev)
+{
+	struct hci_peer_ce_len *peer, *tmp;
+
+	lockdep_assert_held(&hdev->lock);
+	list_for_each_entry_safe(peer, tmp, &hdev->le_ce_lengths, list) {
+		list_del(&peer->list);
+		kfree(peer);
+	}
+}
+
 static void hci_conn_params_clear_all(struct hci_dev *hdev)
 {
 	struct hci_conn_params *params, *tmp;
@@ -2692,6 +2786,7 @@ struct hci_dev *hci_alloc_dev_priv(int sizeof_priv)
 	INIT_LIST_HEAD(&hdev->le_accept_list);
 	INIT_LIST_HEAD(&hdev->le_resolv_list);
 	INIT_LIST_HEAD(&hdev->le_conn_params);
+	INIT_LIST_HEAD(&hdev->le_ce_lengths);
 	INIT_LIST_HEAD(&hdev->pend_le_conns);
 	INIT_LIST_HEAD(&hdev->pend_le_reports);
 	INIT_LIST_HEAD(&hdev->conn_hash.list);
@@ -2925,6 +3020,7 @@ void hci_release_dev(struct hci_dev *hdev)
 	hci_bdaddr_list_clear(&hdev->le_accept_list);
 	hci_bdaddr_list_clear(&hdev->le_resolv_list);
 	hci_conn_params_clear_all(hdev);
+	hci_ce_len_clear(hdev);
 	hci_discovery_filter_clear(hdev);
 	hci_blocked_keys_clear(hdev);
 	hci_codec_list_clear(&hdev->local_codecs);
