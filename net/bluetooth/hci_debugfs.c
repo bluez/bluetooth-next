@@ -1381,7 +1381,10 @@ static ssize_t vendor_diag_write(struct file *file, const char __user *user_buf,
 		goto done;
 
 	hci_req_sync_lock(hdev);
-	err = hdev->set_diag(hdev, enable);
+	if (hci_dev_test_flag(hdev, HCI_UNREGISTER))
+		err = -ENODEV;
+	else
+		err = hdev->set_diag(hdev, enable);
 	hci_req_sync_unlock(hdev);
 
 	if (err < 0)
