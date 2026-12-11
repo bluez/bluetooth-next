@@ -578,6 +578,8 @@ struct hci_dev {
 	/* Serializes the writers of link_keys, see hci_add_link_key() */
 	struct mutex		link_keys_lock;
 	struct list_head	long_term_keys;
+	/* Serialises the writers of long_term_keys */
+	struct mutex		ltks_lock;
 	struct list_head	identity_resolving_keys;
 	/* Serialises the writers of identity_resolving_keys */
 	struct mutex		irks_lock;
@@ -1983,6 +1985,8 @@ struct smp_ltk *hci_add_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr,
 struct smp_ltk *hci_find_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr,
 			     u8 addr_type, u8 role);
 int hci_remove_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 bdaddr_type);
+void hci_del_ltk(struct hci_dev *hdev, struct smp_ltk *ltk);
+void hci_del_debug_ltk(struct hci_dev *hdev, struct smp_ltk *ltk);
 void hci_smp_ltks_clear(struct hci_dev *hdev);
 int hci_remove_link_key(struct hci_dev *hdev, bdaddr_t *bdaddr);
 

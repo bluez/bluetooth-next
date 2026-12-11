@@ -742,30 +742,22 @@ static void smp_chan_destroy(struct l2cap_conn *conn)
 
 	crypto_free_kpp(smp->tfm_ecdh);
 
-	/* Ensure that we don't leave any debug key around if debug key
-	 * support hasn't been explicitly enabled.
+	/* If pairing failed clean up any keys we might have; otherwise ensure
+	 * that we don't leave any debug key around if debug key support hasn't
+	 * been explicitly enabled.
 	 */
-	if (smp->ltk && smp->ltk->type == SMP_LTK_P256_DEBUG &&
-	    !hci_dev_test_flag(hcon->hdev, HCI_KEEP_DEBUG_KEYS)) {
-		list_del_rcu(&smp->ltk->list);
-		kfree_rcu(smp->ltk, rcu);
-		smp->ltk = NULL;
-	}
-
-	/* If pairing failed clean up any keys we might have */
 	if (!complete) {
-		if (smp->ltk) {
-			list_del_rcu(&smp->ltk->list);
-			kfree_rcu(smp->ltk, rcu);
-		}
+		if (smp->ltk)
+			hci_del_ltk(hcon->hdev, smp->ltk);
 
-		if (smp->responder_ltk) {
-			list_del_rcu(&smp->responder_ltk->list);
-			kfree_rcu(smp->responder_ltk, rcu);
-		}
+		if (smp->responder_ltk)
+			hci_del_ltk(hcon->hdev, smp->responder_ltk);
 
 		if (smp->remote_irk)
 			hci_del_irk(hcon->hdev, smp->remote_irk);
+	} else if (smp->ltk &&
+		   !hci_dev_test_flag(hcon->hdev, HCI_KEEP_DEBUG_KEYS)) {
+		hci_del_debug_ltk(hcon->hdev, smp->ltk);
 	}
 
 	chan->data = NULL;
