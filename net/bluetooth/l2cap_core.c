@@ -8056,6 +8056,11 @@ int l2cap_chan_connect(struct l2cap_chan *chan, __le16 psm, u16 cid,
 	bacpy(&chan->src, &hcon->src);
 	chan->src_type = bdaddr_src_type(hcon);
 
+	if (chan->chan_type == L2CAP_CHAN_CONN_ORIENTED && psm &&
+	    bdaddr_type_is_le(chan->src_type) &&
+	    chan->mode != L2CAP_MODE_EXT_FLOWCTL)
+		chan->mode = L2CAP_MODE_LE_FLOWCTL;
+
 	__l2cap_chan_add(conn, chan);
 
 	lockdep_assert_held(&chan->conn->lock);
