@@ -1797,6 +1797,9 @@ static int rfcomm_recv_mcc(struct rfcomm_session *s, struct sk_buff *skb)
 	cr   = __test_cr(mcc->type);
 	type = __get_mcc_type(mcc->type);
 	len  = __get_mcc_len(mcc->len);
+	if (skb->len < len)
+		return -EILSEQ;
+	skb_trim(skb, len);
 
 	BT_DBG("%p type 0x%x cr %d", s, type, cr);
 
