@@ -660,6 +660,8 @@ struct l2cap_conn {
 
 	__u8			disc_reason;
 
+	/* Protects conn->smp pointer lookup against teardown */
+	spinlock_t		smp_lock;
 	struct l2cap_chan	*smp;
 
 	struct list_head	chan_l __guarded_by(&lock);
