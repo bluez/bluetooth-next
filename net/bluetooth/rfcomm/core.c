@@ -1512,7 +1512,7 @@ static int rfcomm_recv_sabm(struct rfcomm_session *s, u8 dlci)
 	return 0;
 }
 
-static int rfcomm_apply_pn(struct rfcomm_dlc *d, int cr, struct rfcomm_pn *pn)
+static int rfcomm_apply_pn(struct rfcomm_dlc *d, struct rfcomm_pn *pn)
 {
 	struct rfcomm_session *s = d->session;
 
@@ -1539,7 +1539,7 @@ static int rfcomm_apply_pn(struct rfcomm_dlc *d, int cr, struct rfcomm_pn *pn)
 	if (!d->mtu)
 		d->mtu = RFCOMM_DEFAULT_MTU;
 
-	if (cr && d->mtu > s->mtu)
+	if (d->mtu > s->mtu)
 		d->mtu = s->mtu;
 
 	return 0;
@@ -1565,13 +1565,13 @@ static int rfcomm_recv_pn(struct rfcomm_session *s, int cr, struct sk_buff *skb)
 	if (d) {
 		if (cr) {
 			/* PN request */
-			rfcomm_apply_pn(d, cr, pn);
+			rfcomm_apply_pn(d, pn);
 			rfcomm_send_pn(s, 0, d);
 		} else {
 			/* PN response */
 			switch (d->state) {
 			case BT_CONFIG:
-				rfcomm_apply_pn(d, cr, pn);
+				rfcomm_apply_pn(d, pn);
 
 				d->state = BT_CONNECT;
 				rfcomm_send_sabm(s, d->dlci);
@@ -1591,7 +1591,7 @@ static int rfcomm_recv_pn(struct rfcomm_session *s, int cr, struct sk_buff *skb)
 			d->addr = __addr(s->initiator, dlci);
 			rfcomm_dlc_link(s, d);
 
-			rfcomm_apply_pn(d, cr, pn);
+			rfcomm_apply_pn(d, pn);
 
 			d->state = BT_OPEN;
 			rfcomm_send_pn(s, 0, d);
