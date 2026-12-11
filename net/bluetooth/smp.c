@@ -764,10 +764,8 @@ static void smp_chan_destroy(struct l2cap_conn *conn)
 			kfree_rcu(smp->responder_ltk, rcu);
 		}
 
-		if (smp->remote_irk) {
-			list_del_rcu(&smp->remote_irk->list);
-			kfree_rcu(smp->remote_irk, rcu);
-		}
+		if (smp->remote_irk)
+			hci_del_irk(hcon->hdev, smp->remote_irk);
 	}
 
 	chan->data = NULL;

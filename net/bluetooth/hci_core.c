@@ -1136,10 +1136,14 @@ void hci_smp_irks_clear(struct hci_dev *hdev)
 {
 	struct smp_irk *k, *tmp;
 
+	mutex_lock(&hdev->irks_lock);
+
 	list_for_each_entry_safe(k, tmp, &hdev->identity_resolving_keys, list) {
 		list_del_rcu(&k->list);
 		kfree_rcu(k, rcu);
 	}
+
+	mutex_unlock(&hdev->irks_lock);
 }
 
 void hci_blocked_keys_clear(struct hci_dev *hdev)
@@ -1444,16 +1448,19 @@ struct smp_irk *hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
 {
 	struct smp_irk *irk, *old_irk;
 
+	mutex_lock(&hdev->irks_lock);
+
 	old_irk = hci_find_irk_by_addr(hdev, bdaddr, addr_type);
 	irk = old_irk;
 	if (!irk) {
 		irk = kzalloc_obj(*irk);
-		if (!irk)
+		if (!irk) {
+			mutex_unlock(&hdev->irks_lock);
 			return NULL;
+		}
 
 		bacpy(&irk->bdaddr, bdaddr);
 		irk->addr_type = addr_type;
-
 	}
 
 	memcpy(irk->val, val, 16);
@@ -1461,6 +1468,8 @@ struct smp_irk *hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
 
 	if (!old_irk)
 		list_add_rcu(&irk->list, &hdev->identity_resolving_keys);
+
+	mutex_unlock(&hdev->irks_lock);
 
 	return irk;
 }
@@ -1530,6 +1539,8 @@ void hci_remove_irk(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 addr_type)
 {
 	struct smp_irk *k, *tmp;
 
+	mutex_lock(&hdev->irks_lock);
+
 	list_for_each_entry_safe(k, tmp, &hdev->identity_resolving_keys, list) {
 		if (bacmp(bdaddr, &k->bdaddr) || k->addr_type != addr_type)
 			continue;
@@ -1539,6 +1550,25 @@ void hci_remove_irk(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 addr_type)
 		list_del_rcu(&k->list);
 		kfree_rcu(k, rcu);
 	}
+
+	mutex_unlock(&hdev->irks_lock);
+}
+
+void hci_del_irk(struct hci_dev *hdev, struct smp_irk *irk)
+{
+	struct smp_irk *k;
+
+	mutex_lock(&hdev->irks_lock);
+
+	list_for_each_entry(k, &hdev->identity_resolving_keys, list) {
+		if (k == irk) {
+			list_del_rcu(&irk->list);
+			kfree_rcu(irk, rcu);
+			break;
+		}
+	}
+
+	mutex_unlock(&hdev->irks_lock);
 }
 
 bool hci_bdaddr_is_paired(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 type)
@@ -2673,6 +2703,7 @@ struct hci_dev *hci_alloc_dev_priv(int sizeof_priv)
 
 	mutex_init(&hdev->lock);
 	mutex_init(&hdev->link_keys_lock);
+	mutex_init(&hdev->irks_lock);
 	mutex_init(&hdev->req_lock);
 	mutex_init(&hdev->mgmt_pending_lock);
 	mutex_init(&hdev->remote_oob_lock);
