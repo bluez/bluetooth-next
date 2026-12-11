@@ -2352,6 +2352,23 @@ done:
 	hci_conn_put(conn);
 }
 
+/* An instance was made periodic with Add Periodic Advertising Parameters, or
+ * waits for that command, which is queued.
+ */
+static bool hci_per_adv_over_mgmt(struct hci_dev *hdev)
+{
+	struct adv_info *adv;
+
+	lockdep_assert_held(&hdev->lock);
+
+	list_for_each_entry(adv, &hdev->adv_instances, list) {
+		if (hci_adv_per_adv_params_set(adv) || adv->per_adv_cmd)
+			return true;
+	}
+
+	return false;
+}
+
 struct hci_conn *hci_bind_bis(struct hci_dev *hdev, bdaddr_t *dst, __u8 sid,
 			      struct bt_iso_qos_ext *qos,
 			      __u8 base_len, __u8 *base, u16 timeout)
@@ -2360,6 +2377,14 @@ struct hci_conn *hci_bind_bis(struct hci_dev *hdev, bdaddr_t *dst, __u8 sid,
 	struct hci_conn *parent;
 	__u8 eir[HCI_MAX_PER_AD_LENGTH];
 	struct hci_link *link;
+
+	/* A BIG and periodic advertising which was set up over MGMT do not
+	 * run on one controller at the same time. Add Periodic Advertising
+	 * Parameters checks the other way round, also under hdev->lock, so
+	 * the one which comes first stays.
+	 */
+	if (hci_per_adv_over_mgmt(hdev))
+		return ERR_PTR(-EBUSY);
 
 	/* Look for any BIS that is open for rebinding */
 	conn = hci_conn_hash_lookup_big_state(hdev, qos->bcast.big, BT_OPEN,
