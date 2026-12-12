@@ -1515,6 +1515,7 @@ void hci_conn_failed(struct hci_conn *conn, u8 status)
 u8 hci_conn_set_handle(struct hci_conn *conn, u16 handle)
 {
 	struct hci_dev *hdev = conn->hdev;
+	struct hci_conn *hcon;
 
 	bt_dev_dbg(hdev, "hcon %p handle 0x%4.4x", conn, handle);
 
@@ -1524,6 +1525,12 @@ u8 hci_conn_set_handle(struct hci_conn *conn, u16 handle)
 	if (handle > HCI_CONN_HANDLE_MAX) {
 		bt_dev_err(hdev, "Invalid handle: 0x%4.4x > 0x%4.4x",
 			   handle, HCI_CONN_HANDLE_MAX);
+		return HCI_ERROR_INVALID_PARAMETERS;
+	}
+
+	hcon = hci_conn_hash_lookup_handle(hdev, handle);
+	if (hcon && hcon != conn) {
+		bt_dev_err(hdev, "Handle 0x%4.4x already used", handle);
 		return HCI_ERROR_INVALID_PARAMETERS;
 	}
 
