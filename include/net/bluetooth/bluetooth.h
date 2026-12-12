@@ -499,6 +499,7 @@ struct bt_sock {
 	struct list_head accept_q;
 	spinlock_t accept_q_lock; /* protects accept_q */
 	struct sock *parent;
+	u64 parent_ino;
 	unsigned long flags;
 	void (*skb_msg_name)(struct sk_buff *, void *, int *);
 	void (*skb_put_cmsg)(struct sk_buff *, struct msghdr *, struct sock *);

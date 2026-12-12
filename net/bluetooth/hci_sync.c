@@ -6698,14 +6698,14 @@ static int hci_reject_conn_sync(struct hci_dev *hdev, struct hci_conn *conn,
 int hci_abort_conn_sync(struct hci_dev *hdev, struct hci_conn *conn, u8 reason)
 {
 	int err = 0;
-	u16 handle = conn->handle;
 	bool disconnect = false;
-	struct hci_conn *c;
+	bool disconnected = false;
 
 	switch (conn->state) {
 	case BT_CONNECTED:
 	case BT_CONFIG:
 		err = hci_disconnect_sync(hdev, conn, reason);
+		disconnected = true;
 		break;
 	case BT_CONNECT:
 		err = hci_connect_cancel_sync(hdev, conn, reason);
@@ -6724,10 +6724,23 @@ int hci_abort_conn_sync(struct hci_dev *hdev, struct hci_conn *conn, u8 reason)
 	hci_dev_lock(hdev);
 
 	/* Check if the connection has been cleaned up concurrently */
-	c = hci_conn_hash_lookup_handle(hdev, handle);
-	if (!c || c != conn) {
+	if (!hci_conn_valid(hdev, conn)) {
 		err = 0;
 		goto unlock;
+	}
+
+	/* If the connection completed while cancelling, disconnect it now */
+	if (!disconnected &&
+	    (conn->state == BT_CONNECTED || conn->state == BT_CONFIG)) {
+		hci_conn_get(conn);
+		hci_dev_unlock(hdev);
+		err = hci_disconnect_sync(hdev, conn, reason);
+		hci_conn_put(conn);
+		hci_dev_lock(hdev);
+		if (!hci_conn_valid(hdev, conn)) {
+			err = 0;
+			goto unlock;
+		}
 	}
 
 	/* Cleanup hci_conn object if it cannot be cancelled as it

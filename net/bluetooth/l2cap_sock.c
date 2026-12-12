@@ -1828,7 +1828,6 @@ static void l2cap_sock_teardown_cb(struct l2cap_chan *chan, int err)
 	parent = bt_sk(sk)->parent;
 
 	switch (chan->state) {
-	case BT_OPEN:
 	case BT_BOUND:
 	case BT_CLOSED:
 		break;
@@ -1838,6 +1837,10 @@ static void l2cap_sock_teardown_cb(struct l2cap_chan *chan, int err)
 		chan->state = BT_CLOSED;
 
 		break;
+	case BT_OPEN:
+		if (!parent)
+			break;
+		fallthrough;
 	default:
 		sk->sk_state = BT_CLOSED;
 		chan->state = BT_CLOSED;

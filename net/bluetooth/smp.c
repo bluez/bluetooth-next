@@ -742,32 +742,22 @@ static void smp_chan_destroy(struct l2cap_conn *conn)
 
 	crypto_free_kpp(smp->tfm_ecdh);
 
-	/* Ensure that we don't leave any debug key around if debug key
-	 * support hasn't been explicitly enabled.
+	/* If pairing failed clean up any keys we might have; otherwise ensure
+	 * that we don't leave any debug key around if debug key support hasn't
+	 * been explicitly enabled.
 	 */
-	if (smp->ltk && smp->ltk->type == SMP_LTK_P256_DEBUG &&
-	    !hci_dev_test_flag(hcon->hdev, HCI_KEEP_DEBUG_KEYS)) {
-		list_del_rcu(&smp->ltk->list);
-		kfree_rcu(smp->ltk, rcu);
-		smp->ltk = NULL;
-	}
-
-	/* If pairing failed clean up any keys we might have */
 	if (!complete) {
-		if (smp->ltk) {
-			list_del_rcu(&smp->ltk->list);
-			kfree_rcu(smp->ltk, rcu);
-		}
+		if (smp->ltk)
+			hci_del_ltk(hcon->hdev, smp->ltk);
 
-		if (smp->responder_ltk) {
-			list_del_rcu(&smp->responder_ltk->list);
-			kfree_rcu(smp->responder_ltk, rcu);
-		}
+		if (smp->responder_ltk)
+			hci_del_ltk(hcon->hdev, smp->responder_ltk);
 
-		if (smp->remote_irk) {
-			list_del_rcu(&smp->remote_irk->list);
-			kfree_rcu(smp->remote_irk, rcu);
-		}
+		if (smp->remote_irk)
+			hci_del_irk(hcon->hdev, smp->remote_irk);
+	} else if (smp->ltk &&
+		   !hci_dev_test_flag(hcon->hdev, HCI_KEEP_DEBUG_KEYS)) {
+		hci_del_debug_ltk(hcon->hdev, smp->ltk);
 	}
 
 	chan->data = NULL;
@@ -2431,13 +2421,22 @@ int smp_conn_security(struct hci_conn *hcon, __u8 sec_level)
 		if (smp_ltk_encrypt(conn, hcon->pending_sec_level))
 			return 0;
 
+	spin_lock(&conn->smp_lock);
 	chan = conn->smp;
+	if (chan)
+		chan = l2cap_chan_hold_unless_zero(chan);
+	spin_unlock(&conn->smp_lock);
 	if (!chan) {
 		bt_dev_err(hcon->hdev, "security requested but not available");
 		return 1;
 	}
 
 	l2cap_chan_lock(chan);
+
+	if (!READ_ONCE(conn->smp)) {
+		ret = 1;
+		goto unlock;
+	}
 
 	/* If SMP is already in progress ignore this request */
 	if (chan->data) {
@@ -2480,6 +2479,7 @@ int smp_conn_security(struct hci_conn *hcon, __u8 sec_level)
 
 unlock:
 	l2cap_chan_unlock(chan);
+	l2cap_chan_put(chan);
 	return ret;
 }
 
@@ -3159,7 +3159,9 @@ static void smp_teardown_cb(struct l2cap_chan *chan, int err)
 	if (chan->data)
 		smp_chan_destroy(conn);
 
-	conn->smp = NULL;
+	spin_lock(&conn->smp_lock);
+	WRITE_ONCE(conn->smp, NULL);
+	spin_unlock(&conn->smp_lock);
 	l2cap_chan_put(chan);
 }
 
@@ -3263,7 +3265,9 @@ static void smp_ready_cb(struct l2cap_chan *chan)
 	 * l2cap_core.c ensures that there's no risk this function won't
 	 * get called if smp_new_conn_cb was previously called.
 	 */
-	conn->smp = chan;
+	spin_lock(&conn->smp_lock);
+	WRITE_ONCE(conn->smp, chan);
+	spin_unlock(&conn->smp_lock);
 
 	if (hcon->type == ACL_LINK && test_bit(HCI_CONN_ENCRYPT, hcon->flags))
 		bredr_pairing(chan);
