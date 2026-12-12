@@ -329,13 +329,14 @@ static int btsdio_probe(struct sdio_func *func,
 	if (func->vendor == 0x0104 && func->device == 0x00c5)
 		hci_set_quirk(hdev, HCI_QUIRK_RESET_ON_CLOSE);
 
+	sdio_set_drvdata(func, data);
+
 	err = hci_register_dev(hdev);
 	if (err < 0) {
+		sdio_set_drvdata(func, NULL);
 		hci_free_dev(hdev);
 		return err;
 	}
-
-	sdio_set_drvdata(func, data);
 
 	return 0;
 }
