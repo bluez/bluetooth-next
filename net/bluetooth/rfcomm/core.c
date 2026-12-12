@@ -277,7 +277,7 @@ static void rfcomm_dlc_clear_timer(struct rfcomm_dlc *d)
 {
 	BT_DBG("dlc %p state %ld", d, d->state);
 
-	if (timer_delete(&d->timer))
+	if (timer_delete_sync(&d->timer))
 		rfcomm_dlc_put(d);
 }
 
@@ -807,7 +807,8 @@ static struct rfcomm_session *rfcomm_session_close(struct rfcomm_session *s,
 {
 	struct rfcomm_dlc *d, *n;
 
-	s->state = BT_CLOSED;
+	if (s->state != BT_LISTEN)
+		s->state = BT_CLOSED;
 
 	BT_DBG("session %p state %ld err %d", s, s->state, err);
 
@@ -2263,7 +2264,7 @@ static void rfcomm_kill_listener(void)
 
 	rfcomm_lock();
 	list_for_each_entry_safe(s, n, &session_list, list)
-		rfcomm_session_del(s);
+		rfcomm_session_close(s, ECONNRESET);
 	rfcomm_unlock();
 }
 
