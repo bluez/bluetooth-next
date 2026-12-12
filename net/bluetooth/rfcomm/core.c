@@ -1512,7 +1512,7 @@ static int rfcomm_recv_sabm(struct rfcomm_session *s, u8 dlci)
 	return 0;
 }
 
-static int rfcomm_apply_pn(struct rfcomm_dlc *d, int cr, struct rfcomm_pn *pn)
+static int rfcomm_apply_pn(struct rfcomm_dlc *d, struct rfcomm_pn *pn)
 {
 	struct rfcomm_session *s = d->session;
 
@@ -1539,7 +1539,7 @@ static int rfcomm_apply_pn(struct rfcomm_dlc *d, int cr, struct rfcomm_pn *pn)
 	if (!d->mtu)
 		d->mtu = RFCOMM_DEFAULT_MTU;
 
-	if (cr && d->mtu > s->mtu)
+	if (d->mtu > s->mtu)
 		d->mtu = s->mtu;
 
 	return 0;
@@ -1565,13 +1565,13 @@ static int rfcomm_recv_pn(struct rfcomm_session *s, int cr, struct sk_buff *skb)
 	if (d) {
 		if (cr) {
 			/* PN request */
-			rfcomm_apply_pn(d, cr, pn);
+			rfcomm_apply_pn(d, pn);
 			rfcomm_send_pn(s, 0, d);
 		} else {
 			/* PN response */
 			switch (d->state) {
 			case BT_CONFIG:
-				rfcomm_apply_pn(d, cr, pn);
+				rfcomm_apply_pn(d, pn);
 
 				d->state = BT_CONNECT;
 				rfcomm_send_sabm(s, d->dlci);
@@ -1591,7 +1591,7 @@ static int rfcomm_recv_pn(struct rfcomm_session *s, int cr, struct sk_buff *skb)
 			d->addr = __addr(s->initiator, dlci);
 			rfcomm_dlc_link(s, d);
 
-			rfcomm_apply_pn(d, cr, pn);
+			rfcomm_apply_pn(d, pn);
 
 			d->state = BT_OPEN;
 			rfcomm_send_pn(s, 0, d);
@@ -1797,6 +1797,9 @@ static int rfcomm_recv_mcc(struct rfcomm_session *s, struct sk_buff *skb)
 	cr   = __test_cr(mcc->type);
 	type = __get_mcc_type(mcc->type);
 	len  = __get_mcc_len(mcc->len);
+	if (skb->len < len)
+		return -EILSEQ;
+	skb_trim(skb, len);
 
 	BT_DBG("%p type 0x%x cr %d", s, type, cr);
 
@@ -1883,6 +1886,35 @@ drop:
 	return 0;
 }
 
+static bool rfcomm_frame_len_valid(const u8 *frame, size_t len)
+{
+	size_t header_len;
+	size_t actual_len;
+	u16 payload_len;
+
+	if (len < sizeof(struct rfcomm_hdr) + 1)
+		return false;
+
+	header_len = __test_ea(frame[2]) ? 3 : 4;
+	if (len < header_len + 1)
+		return false;
+
+	payload_len = frame[2] >> 1;
+	if (header_len == 4)
+		payload_len |= (u16)frame[3] << 7;
+
+	actual_len = len - header_len - 1;
+	if (payload_len == actual_len)
+		return true;
+
+	/* UIH/PF on a data DLC may carry one credit octet outside the
+	 * declared information length. DLC credit mode is checked later.
+	 */
+	return __get_type(frame[1]) == RFCOMM_UIH &&
+	       __test_pf(frame[1]) && __get_dlci(frame[0]) &&
+	       payload_len + 1 == actual_len;
+}
+
 static struct rfcomm_session *rfcomm_recv_frame(struct rfcomm_session *s,
 						struct sk_buff *skb)
 {
@@ -1895,14 +1927,33 @@ static struct rfcomm_session *rfcomm_recv_frame(struct rfcomm_session *s,
 		return s;
 	}
 
-	if (skb->len < sizeof(*hdr) + 1 ||
-	    (!__test_ea(hdr->len) && skb->len < sizeof(*hdr) + 2)) {
+	if (!rfcomm_frame_len_valid(skb->data, skb->len)) {
 		kfree_skb(skb);
 		return s;
 	}
 
 	dlci = __get_dlci(hdr->addr);
 	type = __get_type(hdr->ctrl);
+
+	if (type == RFCOMM_UIH && dlci && __test_pf(hdr->ctrl)) {
+		size_t header_len = __test_ea(hdr->len) ? 3 : 4;
+		u16 payload_len = hdr->len >> 1;
+		struct rfcomm_dlc *d;
+
+		if (header_len == 4)
+			payload_len |= (u16)skb->data[3] << 7;
+
+		/* The octet beyond the declared length is a credit only when
+		 * credit-based flow control was negotiated for this DLC.
+		 */
+		if (skb->len == header_len + payload_len + 2) {
+			d = rfcomm_dlc_get(s, dlci);
+			if (!d || !d->cfc) {
+				kfree_skb(skb);
+				return s;
+			}
+		}
+	}
 
 	/* Trim FCS */
 	skb->len--; skb->tail--;
