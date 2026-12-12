@@ -974,23 +974,43 @@ static struct mgmt_pending_cmd *pending_find(u16 opcode, struct hci_dev *hdev)
 u8 mgmt_get_adv_discov_flags(struct hci_dev *hdev)
 {
 	struct mgmt_pending_cmd *cmd;
+	struct mgmt_mode *cp;
+	bool pending = false;
+	u8 flags = 0;
 
 	/* If there's a pending mgmt command the flags will not yet have
-	 * their final values, so check for this first.
+	 * their final values, so check for this first. A command can only
+	 * be freed after it has been unlinked while holding
+	 * mgmt_pending_lock, so the parameters have to be read under it.
 	 */
-	cmd = pending_find(MGMT_OP_SET_DISCOVERABLE, hdev);
-	if (cmd) {
-		struct mgmt_mode *cp = cmd->param;
-		if (cp->val == 0x01)
-			return LE_AD_GENERAL;
-		else if (cp->val == 0x02)
-			return LE_AD_LIMITED;
-	} else {
-		if (hci_dev_test_flag(hdev, HCI_LIMITED_DISCOVERABLE))
-			return LE_AD_LIMITED;
-		else if (hci_dev_test_flag(hdev, HCI_DISCOVERABLE))
-			return LE_AD_GENERAL;
+	mutex_lock(&hdev->mgmt_pending_lock);
+
+	list_for_each_entry(cmd, &hdev->mgmt_pending, list) {
+		if (hci_sock_get_channel(cmd->sk) != HCI_CHANNEL_CONTROL ||
+		    cmd->opcode != MGMT_OP_SET_DISCOVERABLE)
+			continue;
+
+		cp = cmd->param;
+		flags = cp->val;
+		pending = true;
+		break;
 	}
+
+	mutex_unlock(&hdev->mgmt_pending_lock);
+
+	if (pending) {
+		if (flags == 0x01)
+			return LE_AD_GENERAL;
+		else if (flags == 0x02)
+			return LE_AD_LIMITED;
+
+		return 0;
+	}
+
+	if (hci_dev_test_flag(hdev, HCI_LIMITED_DISCOVERABLE))
+		return LE_AD_LIMITED;
+	else if (hci_dev_test_flag(hdev, HCI_DISCOVERABLE))
+		return LE_AD_GENERAL;
 
 	return 0;
 }
