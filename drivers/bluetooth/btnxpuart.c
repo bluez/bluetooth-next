@@ -1944,15 +1944,15 @@ static int nxp_serdev_probe(struct serdev_device *serdev)
 	if (bacmp(&ba, BDADDR_ANY))
 		hci_set_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
 
-	err = hci_register_dev(hdev);
-	if (err < 0) {
-		dev_err(&serdev->dev, "Can't register HCI device\n");
+	if (ps_setup(hdev)) {
+		err = -ENODEV;
 		goto probe_fail;
 	}
 
-	if (ps_setup(hdev)) {
-		err = -ENODEV;
-		goto probe_fail_unregister;
+	err = hci_register_dev(hdev);
+	if (err < 0) {
+		dev_err(&serdev->dev, "Can't register HCI device\n");
+		goto probe_fail_cleanup;
 	}
 
 	hci_devcd_register(hdev, nxp_coredump, nxp_coredump_hdr,
@@ -1960,8 +1960,8 @@ static int nxp_serdev_probe(struct serdev_device *serdev)
 
 	return 0;
 
-probe_fail_unregister:
-	hci_unregister_dev(hdev);
+probe_fail_cleanup:
+	ps_cleanup(nxpdev);
 probe_fail:
 	reset_control_assert(nxpdev->pdn);
 	hci_free_dev(hdev);
