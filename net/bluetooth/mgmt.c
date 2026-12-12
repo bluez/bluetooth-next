@@ -131,6 +131,7 @@ static const u16 mgmt_commands[] = {
 	MGMT_OP_MESH_SEND_CANCEL,
 	MGMT_OP_HCI_CMD_SYNC,
 	MGMT_OP_LOAD_CONN_EVENT_LEN,
+	MGMT_OP_SET_LE_INTERVAL_PREF,
 };
 
 static const u16 mgmt_events[] = {
@@ -8627,6 +8628,45 @@ complete:
 				 status, &rp, sizeof(rp));
 }
 
+static int set_le_interval_pref(struct sock *sk, struct hci_dev *hdev,
+				void *data, u16 len)
+{
+	struct mgmt_cp_set_le_interval_pref *cp = data;
+	u16 interval = le16_to_cpu(cp->interval);
+	u16 seconds = le16_to_cpu(cp->seconds);
+	u8 status = MGMT_STATUS_INVALID_PARAMS;
+	struct hci_conn *conn;
+
+	if (!lmp_le_capable(hdev)) {
+		status = MGMT_STATUS_NOT_SUPPORTED;
+		goto complete;
+	}
+
+	if (cp->addr.type != BDADDR_LE_PUBLIC && cp->addr.type != BDADDR_LE_RANDOM)
+		goto complete;
+
+	if ((interval && (interval < 6 || interval > 3200 || !seconds)) ||
+	    (!interval && seconds) || !bacmp(&cp->addr.bdaddr, BDADDR_ANY))
+		goto complete;
+
+	hci_dev_lock(hdev);
+	conn = hci_conn_hash_lookup_le(hdev, &cp->addr.bdaddr,
+				       le_addr_type(cp->addr.type));
+	if (!conn || conn->state != BT_CONNECTED) {
+		status = MGMT_STATUS_NOT_CONNECTED;
+	} else if (conn->role != HCI_ROLE_MASTER) {
+		status = MGMT_STATUS_NOT_SUPPORTED;
+	} else {
+		hci_conn_set_interval_pref(conn, interval, seconds);
+		status = MGMT_STATUS_SUCCESS;
+	}
+	hci_dev_unlock(hdev);
+
+complete:
+	return mgmt_cmd_complete(sk, hdev->id, MGMT_OP_SET_LE_INTERVAL_PREF,
+				 status, &cp->addr, sizeof(cp->addr));
+}
+
 static int set_external_config(struct sock *sk, struct hci_dev *hdev,
 			       void *data, u16 len)
 {
@@ -10096,6 +10136,7 @@ static const struct hci_mgmt_handler mgmt_handlers[] = {
 	{ load_conn_subrate,       MGMT_LOAD_CONN_SUBRATE_SIZE,
 						HCI_MGMT_VAR_LEN },
 	{ load_conn_event_len,     MGMT_LOAD_CONN_EVENT_LEN_SIZE },
+	{ set_le_interval_pref,    MGMT_SET_LE_INTERVAL_PREF_SIZE },
 };
 
 void mgmt_index_added(struct hci_dev *hdev)
