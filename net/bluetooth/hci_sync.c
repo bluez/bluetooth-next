@@ -5739,9 +5739,11 @@ static int hci_le_set_default_phy_sync(struct hci_dev *hdev)
 {
 	struct hci_cp_le_set_default_phy cp;
 
-	if (!(hdev->commands[35] & 0x20)) {
-		/* If the command is not supported it means only 1M PHY is
-		 * supported.
+	if (!(hdev->commands[35] & 0x20) ||
+	    !(le_2m_capable(hdev) || le_coded_capable(hdev))) {
+		/* If the command is not supported, or neither 2M nor Coded PHY
+		 * is, it means only 1M PHY is supported and there is nothing
+		 * to set.
 		 */
 		hdev->le_tx_def_phys = HCI_LE_SET_PHY_1M;
 		hdev->le_rx_def_phys = HCI_LE_SET_PHY_1M;
