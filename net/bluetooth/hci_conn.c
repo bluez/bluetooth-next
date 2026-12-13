@@ -1515,6 +1515,7 @@ void hci_conn_failed(struct hci_conn *conn, u8 status)
 u8 hci_conn_set_handle(struct hci_conn *conn, u16 handle)
 {
 	struct hci_dev *hdev = conn->hdev;
+	struct hci_conn *hcon;
 
 	bt_dev_dbg(hdev, "hcon %p handle 0x%4.4x", conn, handle);
 
@@ -1532,6 +1533,14 @@ u8 hci_conn_set_handle(struct hci_conn *conn, u16 handle)
 	 */
 	if (conn->abort_reason)
 		return conn->abort_reason;
+
+	hcon = hci_conn_hash_lookup_handle(hdev, handle);
+	if (hcon && hcon != conn &&
+	    !(conn->type == CIS_LINK && hcon->type == CIS_LINK &&
+	      conn->iso_qos.ucast.cig == hcon->iso_qos.ucast.cig)) {
+		bt_dev_err(hdev, "Handle 0x%4.4x already used", handle);
+		return HCI_ERROR_INVALID_PARAMETERS;
+	}
 
 	if (HCI_CONN_HANDLE_UNSET(conn->handle))
 		ida_free(&hdev->unset_handle_ida, conn->handle);
