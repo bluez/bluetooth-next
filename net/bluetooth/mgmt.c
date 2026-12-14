@@ -1058,7 +1058,25 @@ static void rpa_expired(struct work_struct *work)
 	hci_cmd_sync_queue(hdev, rpa_expired_sync, NULL, NULL);
 }
 
-static int set_discoverable_sync(struct hci_dev *hdev, void *data);
+static int discov_off_sync(struct hci_dev *hdev, void *data)
+{
+	int err;
+
+	/* The controller may have been powered off meanwhile */
+	if (!hdev_is_powered(hdev))
+		return 0;
+
+	if (hdev->suspended) {
+		hdev->discov_update_pending = true;
+		return 0;
+	}
+
+	err = hci_update_discoverable_sync(hdev);
+	if (err == -EHOSTDOWN)
+		hdev->discov_update_pending = true;
+
+	return err;
+}
 
 static void discov_off(struct work_struct *work)
 {
@@ -1078,7 +1096,7 @@ static void discov_off(struct work_struct *work)
 	hci_dev_clear_flag(hdev, HCI_DISCOVERABLE);
 	hdev->discov_timeout = 0;
 
-	hci_cmd_sync_queue(hdev, set_discoverable_sync, NULL, NULL);
+	hci_cmd_sync_queue(hdev, discov_off_sync, NULL, NULL);
 
 	mgmt_new_settings(hdev);
 

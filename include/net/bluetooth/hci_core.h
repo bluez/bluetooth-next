@@ -562,6 +562,7 @@ struct hci_dev {
 	enum suspended_state	suspend_state;
 	bool			scanning_paused;
 	bool			suspended;
+	bool			discov_update_pending;
 	u8			wake_reason;
 	bdaddr_t		wake_addr;
 	u8			wake_addr_type;
