@@ -59,6 +59,7 @@ struct rfcomm_dev {
 	struct rfcomm_dlc	*dlc;
 
 	struct device		*tty_dev;
+	struct work_struct	reparent_work;
 
 	atomic_t		wmem_alloc;
 
@@ -130,11 +131,12 @@ static void rfcomm_dev_shutdown(struct tty_port *port)
 	struct rfcomm_dev *dev = container_of(port, struct rfcomm_dev, port);
 	struct device *tty_dev = READ_ONCE(dev->tty_dev);
 
-	if (tty_dev && tty_dev->parent)
-		device_move(tty_dev, NULL, DPM_ORDER_DEV_LAST);
-
 	/* close the dlc */
 	rfcomm_dlc_close(dev->dlc, 0);
+	flush_work(&dev->reparent_work);
+
+	if (tty_dev && tty_dev->parent)
+		device_move(tty_dev, NULL, DPM_ORDER_DEV_LAST);
 }
 
 static const struct tty_port_operations rfcomm_port_ops = {
@@ -199,6 +201,15 @@ static void rfcomm_reparent_device(struct rfcomm_dev *dev)
 
 	hci_dev_unlock(hdev);
 	hci_dev_put(hdev);
+}
+
+static void rfcomm_reparent_work(struct work_struct *work)
+{
+	struct rfcomm_dev *dev = container_of(work, struct rfcomm_dev,
+						     reparent_work);
+
+	rfcomm_reparent_device(dev);
+	tty_port_put(&dev->port);
 }
 
 static ssize_t address_show(struct device *tty_dev,
@@ -275,6 +286,7 @@ static struct rfcomm_dev *__rfcomm_dev_add(struct rfcomm_dev_req *req,
 
 	tty_port_init(&dev->port);
 	dev->port.ops = &rfcomm_port_ops;
+	INIT_WORK(&dev->reparent_work, rfcomm_reparent_work);
 
 	skb_queue_head_init(&dev->pending);
 
@@ -631,7 +643,10 @@ static void rfcomm_dev_state_change(struct rfcomm_dlc *dlc, int err)
 
 	dev->err = err;
 	if (dlc->state == BT_CONNECTED) {
-		rfcomm_reparent_device(dev);
+		/* Reparenting takes hdev->lock and must not hold rfcomm_mutex. */
+		if (tty_port_get(&dev->port) &&
+		    !schedule_work(&dev->reparent_work))
+			tty_port_put(&dev->port);
 
 		wake_up_interruptible(&dev->port.open_wait);
 	} else if (dlc->state == BT_CLOSED)

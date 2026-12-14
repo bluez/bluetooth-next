@@ -66,7 +66,8 @@ static struct socket *rfcomm_session_connect(bdaddr_t *src, bdaddr_t *dst,
 					     u8 sec_level, int *err);
 static struct rfcomm_session *rfcomm_session_add(struct socket *sock, int state);
 static struct rfcomm_session *rfcomm_session_get(bdaddr_t *src, bdaddr_t *dst);
-static struct rfcomm_session *rfcomm_session_del(struct rfcomm_session *s);
+static struct rfcomm_session *rfcomm_session_del(struct rfcomm_session *s)
+	__must_hold(&rfcomm_mutex);
 
 /* ---- RFCOMM frame parsing macros ---- */
 #define __get_dlci(b)     ((b & 0xfc) >> 2)
@@ -779,7 +780,9 @@ static struct rfcomm_session *rfcomm_session_del(struct rfcomm_session *s)
 	list_del(&s->list);
 
 	rfcomm_session_clear_timer(s);
+	rfcomm_unlock();
 	sock_release(s->sock);
+	rfcomm_lock();
 	kfree(s);
 
 	if (state != BT_LISTEN)
@@ -818,6 +821,7 @@ static struct rfcomm_session *rfcomm_session_close(struct rfcomm_session *s,
 	}
 
 	rfcomm_session_clear_timer(s);
+	lockdep_assert_held(&rfcomm_mutex);
 	return rfcomm_session_del(s);
 }
 
@@ -2111,6 +2115,7 @@ static struct rfcomm_session *rfcomm_process_rx(struct rfcomm_session *s)
 }
 
 static void rfcomm_accept_connection(struct rfcomm_session *s)
+	__must_hold(&rfcomm_mutex)
 {
 	struct socket *sock = s->sock, *nsock;
 	int err;
@@ -2139,8 +2144,11 @@ static void rfcomm_accept_connection(struct rfcomm_session *s)
 				l2cap_pi(nsock->sk)->chan->imtu) - 5;
 
 		rfcomm_schedule();
-	} else
+	} else {
+		rfcomm_unlock();
 		sock_release(nsock);
+		rfcomm_lock();
+	}
 }
 
 static struct rfcomm_session *rfcomm_check_connection(struct rfcomm_session *s)
