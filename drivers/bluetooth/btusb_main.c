@@ -70,6 +70,7 @@ static struct usb_driver btusb_driver;
 #define BTUSB_INTEL_NO_WBS_SUPPORT	BIT(26)
 #define BTUSB_ACTIONS_SEMI		BIT(27)
 #define BTUSB_BARROT			BIT(28)
+#define BTUSB_AICSEMI			BIT(29)
 #define BTUSB_QUALCOMM			BIT(30)
 
 static const struct usb_device_id btusb_table[] = {
@@ -946,6 +947,9 @@ static const struct usb_device_id quirks_table[] = {
 
 	/* Actions Semiconductor ATS2851 based devices */
 	{ USB_DEVICE(0x10d7, 0xb012), .driver_info = BTUSB_ACTIONS_SEMI },
+
+	/* AICSemi AIC8800D80 Bluetooth devices */
+	{ USB_DEVICE(0xa69c, 0x8d85), .driver_info = BTUSB_AICSEMI },
 
 	/* Silicon Wave based devices */
 	{ USB_DEVICE(0x0c10, 0x0000), .driver_info = BTUSB_SWAVE },
@@ -2299,6 +2303,9 @@ static struct urb *alloc_bulk_urb(struct hci_dev *hdev, struct sk_buff *skb)
 
 	usb_fill_bulk_urb(urb, data->udev, pipe,
 			  skb->data, skb->len, btusb_tx_complete, skb);
+
+	if (data->match_id->driver_info & BTUSB_AICSEMI)
+		urb->transfer_flags |= URB_ZERO_PACKET;
 
 	skb->dev = (void *)hdev;
 
