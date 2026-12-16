@@ -180,7 +180,6 @@ enum {
 	BTINTEL_PCIE_COREDUMP_INPROGRESS,
 	BTINTEL_PCIE_FWTRIGGER_DUMP_INPROGRESS,
 	BTINTEL_PCIE_USER_TRIGGERED_DUMP,
-	BTINTEL_PCIE_RECOVERY_IN_PROGRESS,
 	BTINTEL_PCIE_HWRFKILL_ON,
 	BTINTEL_PCIE_HW_RFKILL_STATE_CHECK,
 	BTINTEL_PCIE_SETUP_DONE,
@@ -211,11 +210,6 @@ enum msix_mbox_int_causes {
 	BTINTEL_PCIE_CSR_MBOX_STATUS_MBOX2 = BIT(1), /* cause MBOX2 */
 	BTINTEL_PCIE_CSR_MBOX_STATUS_MBOX3 = BIT(2), /* cause MBOX3 */
 	BTINTEL_PCIE_CSR_MBOX_STATUS_MBOX4 = BIT(3), /* cause MBOX4 */
-};
-
-enum btintel_pcie_reset_type {
-	BTINTEL_PCIE_IOSF_PRR_FLR = 0,
-	BTINTEL_PCIE_IOSF_PRR_PLDR = 1,
 };
 
 enum btintel_pcie_mbox_msg {
@@ -881,7 +875,7 @@ struct btintel_pcie_data {
 	struct sk_buff_head	rx_skb_q;
 	struct work_struct	rx_work;
 	struct delayed_work	hw_rfkill_work;
-	struct work_struct      reset_work;
+	struct btintel_reset	*reset;
 
 	struct workqueue_struct	*dump_workqueue;
 	struct work_struct	coredump_work;
@@ -903,7 +897,6 @@ struct btintel_pcie_data {
 	struct txq	txq;
 	struct rxq	rxq;
 	u32	alive_intr_ctxt;
-	enum btintel_pcie_reset_type	reset_type;
 	struct btintel_pcie_dbgc	dbgc;
 	struct btintel_pcie_mdbgc	mdbgc;
 	struct btintel_pcie_dump_header dmp_hdr;
