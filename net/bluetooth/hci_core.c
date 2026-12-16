@@ -1092,8 +1092,14 @@ static void hci_error_reset(struct work_struct *work)
 	else
 		bt_dev_err(hdev, "hardware error 0x%2.2x", hdev->hw_error_code);
 
-	if (!hci_dev_do_close(hdev))
-		hci_dev_do_open(hdev);
+	/* A late initialization event can reach us after open failed.
+	 * Only cycle a device that actually came up. In particular, do
+	 * not reopen a failed user channel before bind unwinds its flags.
+	 */
+	hci_req_sync_lock(hdev);
+	if (test_bit(HCI_UP, &hdev->flags) && !hci_dev_close_sync(hdev))
+		hci_dev_open_sync(hdev);
+	hci_req_sync_unlock(hdev);
 
 	hci_dev_put(hdev);
 }
@@ -3081,8 +3087,8 @@ int hci_recv_frame(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	u8 dev_pkt_type;
 
-	/* Pairs with synchronize_rcu() in hci_dev_close_sync(), so rx_work is
-	 * not queued once the workqueue is being drained.
+	/* Pairs with synchronize_rcu() on failed open and close so rx_work
+	 * is queued before those paths flush it.
 	 */
 	rcu_read_lock();
 
@@ -4287,6 +4293,8 @@ static void hci_rx_work(struct work_struct *work)
 	 * the packet. This helps fuzzing the kernel.
 	 */
 	for (; (skb = skb_dequeue(&hdev->rx_q)); kcov_remote_stop()) {
+		bool initializing;
+
 		kcov_remote_start_common(skb_get_kcov_handle(skb));
 
 		/* Send copy to monitor */
@@ -4297,20 +4305,19 @@ static void hci_rx_work(struct work_struct *work)
 			hci_send_to_sock(hdev, skb);
 		}
 
-		/* If the device has been opened in HCI_USER_CHANNEL,
-		 * the userspace has exclusive access to device.
-		 * When device is HCI_INIT, we still need to process
-		 * the data packets to the driver in order
-		 * to complete its setup().
+		/* A failed open clears HCI_INIT to stop RX submissions before
+		 * draining this queue. Still process initialization events,
+		 * including Hardware Error, but never dispatch data packets.
 		 */
-		if (hci_dev_test_flag(hdev, HCI_USER_CHANNEL) &&
-		    !test_bit(HCI_INIT, &hdev->flags)) {
+		initializing = test_bit_acquire(HCI_INIT, &hdev->flags) ||
+			       hci_dev_test_flag(hdev, HCI_INIT_DRAIN_RX);
+		if (!initializing &&
+		    hci_dev_test_flag(hdev, HCI_USER_CHANNEL)) {
 			kfree_skb(skb);
 			continue;
 		}
 
-		if (test_bit(HCI_INIT, &hdev->flags)) {
-			/* Don't process data packets in this states. */
+		if (initializing) {
 			switch (hci_skb_pkt_type(skb)) {
 			case HCI_ACLDATA_PKT:
 			case HCI_SCODATA_PKT:

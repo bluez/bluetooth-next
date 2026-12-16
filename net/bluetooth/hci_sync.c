@@ -6066,7 +6066,12 @@ static int hci_dev_init_sync(struct hci_dev *hdev)
 		aosp_do_open(hdev);
 	}
 
-	clear_bit(HCI_INIT, &hdev->flags);
+	/* Stop admitting RX on failure, but keep initialization filtering
+	 * for frames already queued. Pairs with hci_rx_work().
+	 */
+	if (ret)
+		hci_dev_set_flag(hdev, HCI_INIT_DRAIN_RX);
+	clear_bit_unlock(HCI_INIT, &hdev->flags);
 
 	return ret;
 }
@@ -6169,7 +6174,10 @@ int hci_dev_open_sync(struct hci_dev *hdev)
 			mgmt_power_on(hdev, ret);
 		}
 	} else {
-		/* Init failed, cleanup */
+		/* Wait for hci_recv_frame() callers that saw HCI_INIT to
+		 * finish queueing rx_work before flushing it and purging rx_q.
+		 */
+		synchronize_rcu();
 		flush_work(&hdev->tx_work);
 
 		/* Since hci_rx_work() is possible to awake new cmd_work
@@ -6177,6 +6185,7 @@ int hci_dev_open_sync(struct hci_dev *hdev)
 		 * hci_cmd_work()
 		 */
 		flush_work(&hdev->rx_work);
+		hci_dev_clear_flag(hdev, HCI_INIT_DRAIN_RX);
 		flush_work(&hdev->cmd_work);
 
 		skb_queue_purge(&hdev->cmd_q);
