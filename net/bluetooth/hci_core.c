@@ -2708,6 +2708,7 @@ struct hci_dev *hci_alloc_dev_priv(int sizeof_priv)
 	INIT_WORK(&hdev->error_reset, hci_error_reset);
 
 	hci_cmd_sync_init(hdev);
+	mgmt_init_discoverable(hdev);
 
 	INIT_DELAYED_WORK(&hdev->power_off, hci_power_off);
 
