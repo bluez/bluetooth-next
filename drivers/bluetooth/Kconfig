@@ -486,4 +486,16 @@ config BT_INTEL_PCIE
 
 	  Say Y here to compiler support for Intel Bluetooth PCIe device into
 	  the kernel or say M to compile it as module (btintel_pcie)
+
+config BT_INTEL_PCIE_KUNIT_TEST
+	bool "KUnit tests for the Intel Bluetooth PCIe driver" if !KUNIT_ALL_TESTS
+	depends on KUNIT=y && BT_INTEL_PCIE=y
+	default KUNIT_ALL_TESTS
+	help
+	  Run KUnit tests for the Intel Bluetooth PCIe driver without a
+	  physical controller. Tests cover firmware handling, mailbox
+	  messages, reset recovery and power management. Run with:
+
+	  ./tools/testing/kunit/kunit.py run --arch=x86_64 \
+	    --kunitconfig=drivers/bluetooth/tests
 endmenu

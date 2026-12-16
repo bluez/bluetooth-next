@@ -2316,6 +2316,8 @@ static int btintel_pcie_read_device_mem(struct btintel_pcie_data *data,
 	int err;
 	u32 *val = buf;
 
+	btintel_test_redirect(btintel_pcie_read_device_mem, data, buf,
+			      dev_addr, len);
 	/* Get device mac access */
 	mutex_lock(&data->mac_access_lock);
 	err = btintel_pcie_get_mac_access(data);
@@ -2697,6 +2699,21 @@ static void btintel_top_reply(struct btintel_pcie_data *data, u32 msg)
 	wake_up(&data->gp0_wait_q);
 }
 
+static void btintel_top_mailbox(struct btintel_pcie_data *data)
+{
+	struct btintel_pcie_mbox *mb = &data->mbox;
+	struct btintel_reset *r = data->reset;
+	u32 status = mb->mbox_status;
+
+	/* MBOX2 may arrive in a later GP1 interrupt. */
+	if (status & BTINTEL_PCIE_CSR_MBOX_STATUS_MBOX1)
+		r->fragment = mb->mbox1 == BTINTEL_PCIE_TOP_SILENT_RESET;
+	if (!r->fragment || !(status & BTINTEL_PCIE_CSR_MBOX_STATUS_MBOX2))
+		return;
+	r->fragment = false;
+	btintel_top_reply(data, mb->mbox2);
+}
+
 static void btintel_pcie_msix_gp1_handler(struct btintel_pcie_data *data)
 {
 	bool target_access = false;
@@ -2706,9 +2723,6 @@ static void btintel_pcie_msix_gp1_handler(struct btintel_pcie_data *data)
 	data->mbox.mbox_status = btintel_pcie_rd_reg32(data, BTINTEL_PCIE_CSR_MBOX_STATUS_REG);
 	if (data->mbox.mbox_status & BTINTEL_PCIE_CSR_MBOX_STATUS_MBOX1) {
 		data->mbox.mbox1 = btintel_pcie_rd_reg32(data, BTINTEL_PCIE_CSR_MBOX_1_REG);
-		/* MBOX2 may arrive in a later GP1 interrupt. */
-		data->reset->fragment = data->mbox.mbox1 ==
-					BTINTEL_PCIE_TOP_SILENT_RESET;
 		if (data->mbox.mbox1 ==
 		    BTINTEL_PCIE_BUILD_SPECIFIC_RESOURCES_MAPPING) {
 			if (data->log_mask & BTINTEL_PCIE_LOG_MBOX)
@@ -2722,11 +2736,8 @@ static void btintel_pcie_msix_gp1_handler(struct btintel_pcie_data *data)
 		data->mbox.mbox2 = btintel_pcie_rd_reg32(data, BTINTEL_PCIE_CSR_MBOX_2_REG);
 		if (target_access)
 			addr = data->mbox.mbox2;
-		if (data->reset->fragment) {
-			data->reset->fragment = false;
-			btintel_top_reply(data, data->mbox.mbox2);
-		}
 	}
+	btintel_top_mailbox(data);
 
 	if (data->mbox.mbox_status & BTINTEL_PCIE_CSR_MBOX_STATUS_MBOX3) {
 		data->mbox.mbox3 = btintel_pcie_rd_reg32(data, BTINTEL_PCIE_CSR_MBOX_3_REG);
@@ -5051,20 +5062,26 @@ static void btintel_pcie_reset(struct btintel_pcie_data *data,
 		btintel_pcie_request_reset(data, action, limit);
 }
 
+static bool btintel_retry_blocked(struct btintel_pcie_data *data)
+{
+	return READ_ONCE(data->reset->history->wifi) ||
+	       test_bit(BTINTEL_PCIE_CORE_HALTED, &data->flags) ||
+	       test_bit(BTINTEL_PCIE_REMOVING, &data->flags);
+}
+
 static int btintel_pcie_download(struct hci_dev *hdev, bool top)
 {
 	int err, fw_dl_retry = 0;
 	struct btintel_pcie_data *data = hci_get_drvdata(hdev);
 	bool fips_crc_failed;
 
+	btintel_test_redirect(btintel_pcie_download, hdev, top);
 	btintel_pcie_fatal_err_load(data);
 
 	while ((err = btintel_pcie_setup_internal(hdev, &fips_crc_failed)) &&
 	       fw_dl_retry++ < 1) {
-		if (fips_crc_failed || err == -ENODEV ||
-		    test_bit(BTINTEL_PCIE_REMOVING, &data->flags) ||
-		    test_bit(BTINTEL_PCIE_CORE_HALTED, &data->flags) ||
-		    READ_ONCE(data->reset->history->wifi) || top)
+		if (fips_crc_failed || err == -ENODEV || top ||
+		    btintel_retry_blocked(data))
 			break;
 
 		bt_dev_err(hdev, "Firmware download retry count: %d",
@@ -5072,9 +5089,7 @@ static int btintel_pcie_download(struct hci_dev *hdev, bool top)
 		btintel_pcie_dump_debug_registers(hdev);
 		btintel_pcie_disable_interrupts(data);
 		btintel_pcie_synchronize_irqs(data);
-		if (READ_ONCE(data->reset->history->wifi) ||
-		    test_bit(BTINTEL_PCIE_CORE_HALTED, &data->flags) ||
-		    test_bit(BTINTEL_PCIE_REMOVING, &data->flags)) {
+		if (btintel_retry_blocked(data)) {
 			btintel_pcie_enable_interrupts(data);
 			break;
 		}
@@ -5253,11 +5268,16 @@ static void btintel_pcie_free_restart_list(void)
 	}
 }
 
-static void btintel_drop_intent(struct btintel_pcie_dev_recovery *rec)
+static void btintel_clear_handoff(struct btintel_pcie_dev_recovery *rec)
 {
 	rec->next = RESET_NEW;
-	rec->recovering = false;
 	rec->extra = false;
+}
+
+static void btintel_drop_intent(struct btintel_pcie_dev_recovery *rec)
+{
+	btintel_clear_handoff(rec);
+	rec->recovering = false;
 	rec->deferred = false;
 	rec->wifi = false;
 }
@@ -5437,6 +5457,7 @@ static int btintel_pcie_perform_pldr(struct btintel_pcie_data *data)
 	};
 	struct pci_dev *tmp = NULL;
 
+	btintel_test_redirect(btintel_pcie_perform_pldr, data);
 	bus = pdev->bus;
 	if (!bus)
 		return -ENODEV;
@@ -5492,6 +5513,7 @@ static int btintel_pcie_retry_flr(struct btintel_pcie_data *data)
 {
 	int err, i = 0;
 
+	btintel_test_redirect(btintel_pcie_retry_flr, data);
 	while ((err = pci_try_reset_function(data->pdev)) == -EAGAIN &&
 	       !test_bit(BTINTEL_PCIE_REMOVING, &data->flags) &&
 	       i++ < BTINTEL_PCIE_RESET_BUSY_RETRIES)
@@ -5520,8 +5542,7 @@ static bool btintel_pcie_reset_complete(struct btintel_pcie_data *data)
 
 	guard(spinlock)(&r->lock);
 	/* A failed reset supersedes any handoff not yet taken by setup. */
-	r->history->next = RESET_NEW;
-	r->history->extra = false;
+	btintel_clear_handoff(r->history);
 
 	guard(spinlock)(&data->irq_lock);
 	/* A timeout reset can mask the only notification of an exception.
@@ -5588,6 +5609,21 @@ static void btintel_pcie_drain_gp1(struct btintel_pcie_data *data)
 	btintel_pcie_msix_gp1_handler(data);
 }
 
+static enum btintel_phase btintel_reset_action(struct btintel_reset *r)
+{
+	guard(spinlock)(&r->lock);
+	if (!r->history->wifi)
+		return r->phase;
+	WRITE_ONCE(r->history->wifi, false);
+	return RESET_PLDR;
+}
+
+static int btintel_reprobe(struct pci_dev *pdev)
+{
+	btintel_test_redirect(btintel_reprobe, pdev);
+	return device_reprobe(&pdev->dev);
+}
+
 static void btintel_pcie_reset_work(struct work_struct *wk)
 {
 	struct btintel_reset *r = container_of(wk, struct btintel_reset, work);
@@ -5606,7 +5642,6 @@ static void btintel_pcie_reset_work(struct work_struct *wk)
 	scoped_guard(spinlock, &r->lock) {
 		if (r->suspended || !btintel_pcie_resetting(data))
 			goto unlock;
-		action = r->phase;
 	}
 
 	disable_work_sync(&data->user_dump_req_work);
@@ -5636,12 +5671,7 @@ static void btintel_pcie_reset_work(struct work_struct *wk)
 
 	/* A WiFi request may have latched while we drained the dumps. */
 	btintel_pcie_drain_gp1(data);
-	scoped_guard(spinlock, &r->lock) {
-		if (rec->wifi) {
-			WRITE_ONCE(rec->wifi, false);
-			action = RESET_PLDR;
-		}
-	}
+	action = btintel_reset_action(r);
 
 	/* A sequence has at most two hardware attempts per binding. Never
 	 * requeue the exception or collect a second dump to retry it.
@@ -5681,7 +5711,7 @@ static void btintel_pcie_reset_work(struct work_struct *wk)
 	else
 		rec->next = RESET_NEW;
 	mutex_unlock(&r->run);
-	err = device_reprobe(&pdev->dev);
+	err = btintel_reprobe(pdev);
 	device_lock(&pdev->dev);
 	if (err != -EPROBE_DEFER && !device_is_bound(&pdev->dev) &&
 	    !rec->deferred) {
@@ -6256,6 +6286,7 @@ static int btintel_pcie_set_dxstate(struct btintel_pcie_data *data, u32 dxstate)
 	long status;
 	u32 dx_intr_timeout_ms = 200;
 
+	btintel_test_redirect(btintel_pcie_set_dxstate, data, dxstate);
 	do {
 		data->gp0_received = false;
 
@@ -6423,8 +6454,7 @@ static int btintel_pcie_suspend_end(struct btintel_pcie_data *data, bool flr)
 	guard(spinlock)(&r->lock);
 	r->suspended = false;
 	if (flr) {
-		r->history->next = RESET_NEW;
-		r->history->extra = false;
+		btintel_clear_handoff(r->history);
 		set_bit(BTINTEL_PCIE_CORE_HALTED, &data->flags);
 		if (r->phase != RESET_PLDR)
 			WRITE_ONCE(r->phase, RESET_FLR);
@@ -6679,3 +6709,7 @@ MODULE_AUTHOR("Tedd Ho-Jeong An <tedd.an@intel.com>");
 MODULE_DESCRIPTION("Intel Bluetooth PCIe transport driver ver " VERSION);
 MODULE_VERSION(VERSION);
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_BT_INTEL_PCIE_KUNIT_TEST)
+#include "tests/btintel_pcie_kunit.c"
+#endif

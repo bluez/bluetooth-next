@@ -9,6 +9,7 @@ Contents:
    :maxdepth: 2
 
    atm/index
+   bluetooth/index
    can/index
    cellular/index
    ethernet/index
