@@ -225,6 +225,7 @@ void bt_accept_enqueue(struct sock *parent, struct sock *sk, bool bh)
 		lock_sock_nested(sk, SINGLE_DEPTH_NESTING);
 
 	bt_sk(sk)->parent = parent;
+	WRITE_ONCE(bt_sk(sk)->parent_ino, sock_i_ino(parent));
 
 	spin_lock_bh(&par->accept_q_lock);
 	list_add_tail(&bt_sk(sk)->accept_q, &par->accept_q);
@@ -264,6 +265,7 @@ void bt_accept_unlink(struct sock *sk)
 	list_del_init(&bt_sk(sk)->accept_q);
 	sk_acceptq_removed(parent);
 	spin_unlock_bh(&bt_sk(parent)->accept_q_lock);
+	WRITE_ONCE(bt_sk(sk)->parent_ino, 0);
 	bt_sk(sk)->parent = NULL;
 	sock_put(sk);
 }
@@ -870,7 +872,7 @@ static int bt_seq_show(struct seq_file *seq, void *v)
 			   sk_wmem_alloc_get(sk),
 			   from_kuid(seq_user_ns(seq), sk_uid(sk)),
 			   sock_i_ino(sk),
-			   bt->parent ? sock_i_ino(bt->parent) : 0ULL);
+			   READ_ONCE(bt->parent_ino));
 
 		if (l->custom_seq_show) {
 			seq_putc(seq, ' ');
