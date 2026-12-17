@@ -19,6 +19,9 @@
 #include <net/bluetooth/hci_core.h>
 
 #include "btintel.h"
+#if IS_ENABLED(CONFIG_BT_INTEL_PCIE_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#endif
 
 #define VERSION "0.1"
 
@@ -1039,6 +1042,9 @@ int btintel_send_intel_reset(struct hci_dev *hdev, u32 boot_param)
 	struct intel_reset params = { 0x00, 0x01, 0x00, 0x01, 0x00000000 };
 	struct sk_buff *skb;
 
+#if IS_ENABLED(CONFIG_BT_INTEL_PCIE_KUNIT_TEST)
+	KUNIT_STATIC_STUB_REDIRECT(btintel_send_intel_reset, hdev, boot_param);
+#endif
 	params.boot_param = cpu_to_le32(boot_param);
 
 	skb = __hci_cmd_sync(hdev, BTINTEL_HCI_OP_RESET, sizeof(params), &params,

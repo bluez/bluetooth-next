@@ -111,6 +111,7 @@ struct btintel_pcie_dev_recovery {
  */
 struct btintel_reset {
 	struct work_struct work;
+	struct workqueue_struct *wq;
 	refcount_t refs;
 	struct mutex run;
 	struct mutex setup;
@@ -2324,6 +2325,8 @@ static int btintel_pcie_read_device_mem(struct btintel_pcie_data *data,
 	int err;
 	u32 *val = buf;
 
+	btintel_test_redirect(btintel_pcie_read_device_mem, data, buf,
+			      dev_addr, len);
 	/* Get device mac access */
 	mutex_lock(&data->mac_access_lock);
 	err = btintel_pcie_get_mac_access(data);
@@ -5048,7 +5051,7 @@ static void btintel_queue_reset(struct btintel_reset *r)
 	if (r->suspended)
 		return;
 	refcount_inc(&r->refs);
-	if (!queue_work(btintel_pcie_reset_wq, &r->work))
+	if (!queue_work(r->wq, &r->work))
 		btintel_reset_put(r);
 }
 
@@ -5211,6 +5214,7 @@ static int btintel_pcie_download(struct hci_dev *hdev, bool top)
 	struct btintel_pcie_data *data = hci_get_drvdata(hdev);
 	bool fips_crc_failed;
 
+	btintel_test_redirect(btintel_pcie_download, hdev, top);
 	btintel_pcie_fatal_err_load(data);
 
 	while ((err = btintel_pcie_setup_internal(hdev, &fips_crc_failed)) &&
@@ -5607,6 +5611,7 @@ static int btintel_pcie_perform_pldr(struct btintel_pcie_data *data)
 	};
 	struct pci_dev *tmp = NULL;
 
+	btintel_test_redirect(btintel_pcie_perform_pldr, data);
 	bus = pdev->bus;
 	if (!bus)
 		return -ENODEV;
@@ -5662,6 +5667,7 @@ static int btintel_pcie_retry_flr(struct btintel_pcie_data *data)
 {
 	int err, i = 0;
 
+	btintel_test_redirect(btintel_pcie_retry_flr, data);
 	while ((err = pci_try_reset_function(data->pdev)) == -EAGAIN &&
 	       !test_bit(BTINTEL_PCIE_REMOVING, &data->flags) &&
 	       i++ < BTINTEL_PCIE_RESET_BUSY_RETRIES)
@@ -5752,6 +5758,12 @@ static enum btintel_phase btintel_reset_action(struct btintel_reset *r)
 	WRITE_ONCE(r->history->wifi, false);
 	r->history->recovering = false;
 	return RESET_PLDR;
+}
+
+static int btintel_reprobe(struct pci_dev *pdev)
+{
+	btintel_test_redirect(btintel_reprobe, pdev);
+	return device_reprobe(&pdev->dev);
 }
 
 static void btintel_pcie_reset_work(struct work_struct *wk)
@@ -5880,7 +5892,7 @@ static void btintel_pcie_reset_work(struct work_struct *wk)
 	else
 		rec->next = RESET_NEW;
 	mutex_unlock(&r->run);
-	err = device_reprobe(&pdev->dev);
+	err = btintel_reprobe(pdev);
 	device_lock(&pdev->dev);
 	if (err != -EPROBE_DEFER && !device_is_bound(&pdev->dev) &&
 	    !rec->deferred) {
@@ -6124,6 +6136,7 @@ static int btintel_pcie_bind(struct pci_dev *pdev,
 	mutex_init(&data->reset->run);
 	mutex_init(&data->reset->setup);
 	spin_lock_init(&data->reset->lock);
+	data->reset->wq = btintel_pcie_reset_wq;
 	INIT_WORK(&data->reset->work, btintel_pcie_reset_work);
 
 	spin_lock_init(&data->irq_lock);
@@ -6463,6 +6476,7 @@ static int btintel_pcie_set_dxstate(struct btintel_pcie_data *data, u32 dxstate)
 	long status;
 	u32 dx_intr_timeout_ms = 200;
 
+	btintel_test_redirect(btintel_pcie_set_dxstate, data, dxstate);
 	do {
 		data->gp0_received = false;
 
@@ -6921,3 +6935,7 @@ MODULE_AUTHOR("Tedd Ho-Jeong An <tedd.an@intel.com>");
 MODULE_DESCRIPTION("Intel Bluetooth PCIe transport driver ver " VERSION);
 MODULE_VERSION(VERSION);
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_BT_INTEL_PCIE_KUNIT_TEST)
+#include "tests/btintel_pcie_kunit.c"
+#endif
