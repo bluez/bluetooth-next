@@ -6203,6 +6203,7 @@ static void hci_pend_le_actions_clear(struct hci_dev *hdev)
 
 	list_for_each_entry(p, &hdev->le_conn_params, list) {
 		hci_pend_le_list_del_init(p);
+		p->explicit_connect = false;
 		if (p->conn) {
 			hci_conn_drop(p->conn);
 			hci_conn_put(p->conn);
