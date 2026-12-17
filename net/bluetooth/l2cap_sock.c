@@ -256,13 +256,6 @@ static int l2cap_sock_connect(struct socket *sock, struct sockaddr_unsized *addr
 			return -EINVAL;
 	}
 
-	/* Use L2CAP_MODE_LE_FLOWCTL (CoC) in case of LE address and
-	 * L2CAP_MODE_EXT_FLOWCTL (ECRED) has not been set.
-	 */
-	if (chan->psm && bdaddr_type_is_le(chan->src_type) &&
-	    chan->mode != L2CAP_MODE_EXT_FLOWCTL)
-		chan->mode = L2CAP_MODE_LE_FLOWCTL;
-
 	err = l2cap_chan_connect(chan, la.l2_psm, __le16_to_cpu(la.l2_cid),
 				 &la.l2_bdaddr, la.l2_bdaddr_type,
 				 READ_ONCE(sk->sk_sndtimeo));
@@ -287,6 +280,7 @@ static int l2cap_sock_listen(struct socket *sock, int backlog)
 
 	BT_DBG("sk %p backlog %d", sk, backlog);
 
+	l2cap_chan_lock(chan);
 	lock_sock(sk);
 
 	if (sk->sk_state != BT_BOUND) {
@@ -333,6 +327,7 @@ static int l2cap_sock_listen(struct socket *sock, int backlog)
 
 done:
 	release_sock(sk);
+	l2cap_chan_unlock(chan);
 	return err;
 }
 
@@ -1373,6 +1368,7 @@ static int l2cap_sock_recvmsg(struct socket *sock, struct msghdr *msg,
 	struct sock *sk = sock->sk;
 	struct l2cap_pinfo *pi = l2cap_pi(sk);
 	bool have_conn;
+	u8 mode;
 	int err;
 
 	if (unlikely(flags & MSG_ERRQUEUE))
@@ -1388,9 +1384,10 @@ static int l2cap_sock_recvmsg(struct socket *sock, struct msghdr *msg,
 	else
 		err = bt_sock_recvmsg(sock, msg, len, flags);
 
-	if (pi->chan->mode != L2CAP_MODE_ERTM &&
-	    pi->chan->mode != L2CAP_MODE_LE_FLOWCTL &&
-	    pi->chan->mode != L2CAP_MODE_EXT_FLOWCTL)
+	mode = READ_ONCE(pi->chan->mode);
+	if (mode != L2CAP_MODE_ERTM &&
+	    mode != L2CAP_MODE_LE_FLOWCTL &&
+	    mode != L2CAP_MODE_EXT_FLOWCTL)
 		return err;
 
 	/* Returning credits must be serialized with the RX path */
@@ -1551,7 +1548,7 @@ static int l2cap_sock_shutdown(struct socket *sock, int how)
 
 	BT_DBG("chan %p state %s", chan, state_to_string(chan->state));
 
-	if (chan->mode == L2CAP_MODE_ERTM &&
+	if (READ_ONCE(chan->mode) == L2CAP_MODE_ERTM &&
 	    chan->unacked_frames > 0 &&
 	    chan->state == BT_CONNECTED) {
 		err = __l2cap_wait_ack(sk, chan);
@@ -1828,7 +1825,6 @@ static void l2cap_sock_teardown_cb(struct l2cap_chan *chan, int err)
 	parent = bt_sk(sk)->parent;
 
 	switch (chan->state) {
-	case BT_OPEN:
 	case BT_BOUND:
 	case BT_CLOSED:
 		break;
@@ -1838,6 +1834,10 @@ static void l2cap_sock_teardown_cb(struct l2cap_chan *chan, int err)
 		chan->state = BT_CLOSED;
 
 		break;
+	case BT_OPEN:
+		if (!parent)
+			break;
+		fallthrough;
 	default:
 		sk->sk_state = BT_CLOSED;
 		chan->state = BT_CLOSED;

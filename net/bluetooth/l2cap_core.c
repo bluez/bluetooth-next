@@ -7823,6 +7823,7 @@ static struct l2cap_conn *l2cap_conn_add(struct hci_conn *hcon)
 	     hci_dev_test_flag(hcon->hdev, HCI_FORCE_BREDR_SMP)))
 		conn->local_fixed_chan |= L2CAP_FC_SMP_BREDR;
 
+	spin_lock_init(&conn->smp_lock);
 	scoped_guard(mutex_init, &conn->lock) {
 		INIT_LIST_HEAD(&conn->chan_l);
 	}
@@ -7892,10 +7893,11 @@ int l2cap_chan_connect(struct l2cap_chan *chan, __le16 psm, u16 cid,
 	struct hci_dev *hdev;
 	bool pending;
 	int state;
+	u8 mode;
 	int err;
 
 	BT_DBG("%pMR -> %pMR (type %u) psm 0x%4.4x mode 0x%2.2x", &chan->src,
-	       dst, dst_type, __le16_to_cpu(psm), chan->mode);
+	       dst, dst_type, __le16_to_cpu(psm), READ_ONCE(chan->mode));
 
 	hdev = hci_get_route(dst, &chan->src, chan->src_type);
 	if (!hdev)
@@ -7919,7 +7921,20 @@ int l2cap_chan_connect(struct l2cap_chan *chan, __le16 psm, u16 cid,
 		goto done;
 	}
 
-	switch (chan->mode) {
+	/* Serialize with BT_SECURITY moving an established channel to and
+	 * from BT_CONFIG while a security upgrade is pending.
+	 */
+	l2cap_chan_lock(chan);
+	state = chan->state;
+	mode = chan->mode;
+	pending = l2cap_chan_security_pending(chan);
+	l2cap_chan_unlock(chan);
+
+	if (chan->chan_type == L2CAP_CHAN_CONN_ORIENTED && psm &&
+	    bdaddr_type_is_le(dst_type) && mode != L2CAP_MODE_EXT_FLOWCTL)
+		mode = L2CAP_MODE_LE_FLOWCTL;
+
+	switch (mode) {
 	case L2CAP_MODE_BASIC:
 		break;
 	case L2CAP_MODE_LE_FLOWCTL:
@@ -7939,14 +7954,6 @@ int l2cap_chan_connect(struct l2cap_chan *chan, __le16 psm, u16 cid,
 		err = -EOPNOTSUPP;
 		goto done;
 	}
-
-	/* Serialize with BT_SECURITY moving an established channel to and
-	 * from BT_CONFIG while a security upgrade is pending.
-	 */
-	l2cap_chan_lock(chan);
-	state = chan->state;
-	pending = l2cap_chan_security_pending(chan);
-	l2cap_chan_unlock(chan);
 
 	switch (state) {
 	case BT_CONNECT:
@@ -8046,6 +8053,7 @@ int l2cap_chan_connect(struct l2cap_chan *chan, __le16 psm, u16 cid,
 	}
 
 	if ((cid && __l2cap_get_chan_by_dcid(conn, cid)) || chan->conn ||
+	    (chan->state != BT_OPEN && chan->state != BT_BOUND) ||
 	    test_bit(FLAG_DEL, &chan->flags)) {
 		hci_conn_drop(hcon);
 		err = -EBUSY;
@@ -8055,6 +8063,11 @@ int l2cap_chan_connect(struct l2cap_chan *chan, __le16 psm, u16 cid,
 	/* Update source addr of the socket */
 	bacpy(&chan->src, &hcon->src);
 	chan->src_type = bdaddr_src_type(hcon);
+
+	if (chan->chan_type == L2CAP_CHAN_CONN_ORIENTED && psm &&
+	    bdaddr_type_is_le(chan->src_type) &&
+	    chan->mode != L2CAP_MODE_EXT_FLOWCTL)
+		WRITE_ONCE(chan->mode, L2CAP_MODE_LE_FLOWCTL);
 
 	__l2cap_chan_add(conn, chan);
 

@@ -1370,6 +1370,12 @@ static ssize_t vendor_diag_write(struct file *file, const char __user *user_buf,
 	if (err)
 		return err;
 
+	hci_req_sync_lock(hdev);
+	if (hci_dev_test_flag(hdev, HCI_UNREGISTER)) {
+		err = -ENODEV;
+		goto unlock;
+	}
+
 	/* When the diagnostic flags are not persistent and the transport
 	 * is not active or in user channel operation, then there is no need
 	 * for the vendor callback. Instead just store the desired value and
@@ -1380,12 +1386,9 @@ static ssize_t vendor_diag_write(struct file *file, const char __user *user_buf,
 	     hci_dev_test_flag(hdev, HCI_USER_CHANNEL)))
 		goto done;
 
-	hci_req_sync_lock(hdev);
 	err = hdev->set_diag(hdev, enable);
-	hci_req_sync_unlock(hdev);
-
 	if (err < 0)
-		return err;
+		goto unlock;
 
 done:
 	if (enable)
@@ -1393,7 +1396,10 @@ done:
 	else
 		hci_dev_clear_flag(hdev, HCI_VENDOR_DIAG);
 
-	return count;
+unlock:
+	hci_req_sync_unlock(hdev);
+
+	return err < 0 ? err : count;
 }
 
 static const struct file_operations vendor_diag_fops = {
