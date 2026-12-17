@@ -799,9 +799,11 @@ static int btintel_pcie_submit_rx(struct btintel_pcie_data *data)
 	 * buffer
 	 */
 	btintel_pcie_prepare_rx(rxq, frbd_index);
+	dma_wmb();
 
 	frbd_index = (frbd_index + 1) % rxq->count;
 	data->ia.tr_hia[BTINTEL_PCIE_RXQ_NUM] = frbd_index;
+	dma_wmb();
 	ipc_print_ia_ring(data->hdev, &data->ia, BTINTEL_PCIE_RXQ_NUM);
 
 	/* Set the doorbell to notify the device */
@@ -3881,12 +3883,9 @@ static int btintel_pcie_config_pcie(struct pci_dev *pdev,
 
 	pci_set_master(pdev);
 
-	err = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
-	if (err) {
-		err = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
-		if (err)
-			return err;
-	}
+	err = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+	if (err)
+		return err;
 
 	data->base_addr = pcim_iomap_region(pdev, 0, KBUILD_MODNAME);
 	if (IS_ERR(data->base_addr))
