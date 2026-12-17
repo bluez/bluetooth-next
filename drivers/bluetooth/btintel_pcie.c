@@ -79,6 +79,7 @@ struct btintel_pcie_dev_recovery {
 	struct list_head list;
 	u8 count;
 	time64_t last_error;
+	struct task_struct *top_owner;
 	char name[];
 };
 
@@ -100,6 +101,8 @@ struct btintel_pcie_dev_recovery {
 /* Wait for the firmware to answer the D3 entry (D3_START) dump doorbell */
 #define BTINTEL_PCIE_D3_COREDUMP_TIMEOUT_MS	2000
 
+#define TOP_REPLY_MS		250
+#define TOP_ROLE_SWITCH_MS	5000
 #define BTINTEL_PCIE_RESET_WINDOW_SECS		5
 #define BTINTEL_PCIE_FLR_MAX_RETRY	1
 #define BTINTEL_PCIE_RESET_BUSY_RETRIES	25
@@ -669,13 +672,37 @@ static inline void btintel_pcie_dump_debug_registers(struct hci_dev *hdev)
 static inline bool btintel_pcie_in_d3(struct btintel_pcie_data *data);
 static void btintel_pcie_user_dump_req_worker(struct work_struct *work);
 
+static void btintel_pcie_reset_ia(struct btintel_pcie_data *data);
+static int btintel_pcie_start_rx(struct btintel_pcie_data *data);
+
+/* In ROM there is no GP0 alive interrupt to restart RX. Exclude the
+ * single MSI-X thread until the last buffer is posted, and pin the vector
+ * against removal. Setup waits for cmd_work.
+ */
+static int btintel_pcie_restart_rx(struct btintel_pcie_data *data)
+{
+	int irq, err;
+
+	guard(mutex)(&data->top.rx_lock);
+	if (test_bit(BTINTEL_PCIE_REMOVING, &data->flags))
+		return -ENODEV;
+	if (!READ_ONCE(data->top.waiting))
+		return -ECANCELED;
+	irq = data->msix_entries[0].vector;
+	disable_irq(irq);
+	btintel_pcie_reset_ia(data);
+	err = btintel_pcie_start_rx(data);
+	enable_irq(irq);
+	return err;
+}
+
 static int btintel_pcie_send_sync(struct btintel_pcie_data *data,
 				  struct sk_buff *skb, u32 pkt_type, u16 opcode)
 {
 	int ret;
 	u16 tfd_index;
 	u32 old_ctxt;
-	bool wait_on_alive = false;
+	bool wait_on_alive = false, top_rom = false;
 	struct hci_dev *hdev = data->hdev;
 
 	struct txq *txq = &data->txq;
@@ -697,7 +724,18 @@ static int btintel_pcie_send_sync(struct btintel_pcie_data *data,
 	wait_on_alive = (pkt_type == BTINTEL_PCIE_HCI_CMD_PKT &&
 		(opcode == BTINTEL_HCI_OP_RESET || opcode == HCI_OP_RESET));
 
-	if (wait_on_alive) {
+	if (wait_on_alive && READ_ONCE(data->top.waiting)) {
+		u32 stage;
+
+		stage = btintel_pcie_rd_reg32(data,
+					      BTINTEL_PCIE_CSR_BOOT_STAGE_REG);
+		top_rom = (stage & BTINTEL_PCIE_CSR_BOOT_STAGE_ROM) &&
+			  !(stage & (BTINTEL_PCIE_CSR_BOOT_STAGE_IML |
+				     BTINTEL_PCIE_CSR_BOOT_STAGE_OPFW));
+	}
+	if (top_rom) {
+		data->alive_intr_ctxt = BTINTEL_PCIE_FW_DL;
+	} else if (wait_on_alive) {
 		data->gp0_received = false;
 		old_ctxt = data->alive_intr_ctxt;
 		data->alive_intr_ctxt =
@@ -737,6 +775,9 @@ static int btintel_pcie_send_sync(struct btintel_pcie_data *data,
 		btintel_pcie_dump_debug_registers(data->hdev);
 		return -ETIME;
 	}
+
+	if (top_rom)
+		return btintel_pcie_restart_rx(data);
 
 	if (wait_on_alive) {
 		ret = wait_event_timeout(data->gp0_wait_q,
@@ -2559,6 +2600,48 @@ exit_on_error:
 	return err;
 }
 
+/* GP1 completes the mailbox wait. GP0 still owns boot stage changes. */
+static void btintel_top_reply(struct btintel_pcie_data *data, u32 msg)
+{
+	struct btintel_pcie_top *r = &data->top;
+
+	guard(spinlock)(&data->irq_lock);
+	if (!r->waiting)
+		return;
+	if (r->response == TOP_NACK)
+		return;
+	if (msg == BTINTEL_PCIE_TOP_RESET_WIFI_REQ_ROLE_SWITCH) {
+		if (r->response != TOP_SWITCH)
+			r->deadline = jiffies +
+				msecs_to_jiffies(TOP_ROLE_SWITCH_MS);
+		WRITE_ONCE(r->response, TOP_SWITCH);
+	} else if (msg == BTINTEL_PCIE_TOP_RESET_WIFI_ACK) {
+		if (r->response == TOP_PENDING) {
+			r->deadline = jiffies + msecs_to_jiffies(TOP_REPLY_MS);
+			WRITE_ONCE(r->response, TOP_ACK);
+		}
+	} else {
+		WRITE_ONCE(r->response, TOP_NACK);
+	}
+	complete(&r->reply);
+	wake_up(&data->gp0_wait_q);
+}
+
+static void btintel_top_mailbox(struct btintel_pcie_data *data)
+{
+	struct btintel_pcie_mbox *mb = &data->mbox;
+	struct btintel_pcie_top *r = &data->top;
+	u32 status = mb->mbox_status;
+
+	/* MBOX2 may arrive in a later GP1 interrupt. */
+	if (status & BTINTEL_PCIE_CSR_MBOX_STATUS_MBOX1)
+		r->fragment = mb->mbox1 == BTINTEL_PCIE_TOP_SILENT_RESET;
+	if (!r->fragment || !(status & BTINTEL_PCIE_CSR_MBOX_STATUS_MBOX2))
+		return;
+	r->fragment = false;
+	btintel_top_reply(data, mb->mbox2);
+}
+
 static void btintel_pcie_msix_gp1_handler(struct btintel_pcie_data *data)
 {
 	bool target_access = false;
@@ -2582,6 +2665,8 @@ static void btintel_pcie_msix_gp1_handler(struct btintel_pcie_data *data)
 		if (target_access)
 			addr = data->mbox.mbox2;
 	}
+
+	btintel_top_mailbox(data);
 
 	if (data->mbox.mbox_status & BTINTEL_PCIE_CSR_MBOX_STATUS_MBOX3) {
 		data->mbox.mbox3 = btintel_pcie_rd_reg32(data, BTINTEL_PCIE_CSR_MBOX_3_REG);
@@ -2681,9 +2766,7 @@ static void btintel_pcie_msix_gp0_handler(struct btintel_pcie_data *data)
 		signal_waitq = true;
 		break;
 	case BTINTEL_PCIE_FW_DL:
-		/* Error case is already handled. Ideally control shall not
-		 * reach here
-		 */
+		signal_waitq = READ_ONCE(data->top.waiting);
 		break;
 	case BTINTEL_PCIE_INTEL_HCI_RESET1:
 		if (btintel_pcie_in_op(data)) {
@@ -3297,6 +3380,11 @@ static void btintel_pcie_msix_hw_exp_handler(struct btintel_pcie_data *data)
 	 */
 	if (test_and_set_bit(BTINTEL_PCIE_CORE_HALTED, &data->flags))
 		return;
+
+	if (READ_ONCE(data->top.waiting)) {
+		complete(&data->top.reply);
+		wake_up(&data->gp0_wait_q);
+	}
 
 	/* Queue companion coredump first so it is appended after hwexp_work
 	 * on the ordered @dump_workqueue (preserves the original
@@ -4734,17 +4822,119 @@ exit_error:
 	return err;
 }
 
+static bool btintel_top_finished(struct btintel_pcie_data *data)
+{
+	struct btintel_pcie_top *r = &data->top;
+
+	return test_bit(BTINTEL_PCIE_REMOVING, &data->flags) ||
+	       test_bit(BTINTEL_PCIE_CORE_HALTED, &data->flags) ||
+	       READ_ONCE(r->response) == TOP_NACK ||
+	       !btintel_pcie_rd_reg32(data, BTINTEL_PCIE_CSR_BOOT_STAGE_REG);
+}
+
+static int btintel_top_wait(struct btintel_pcie_data *data)
+{
+	struct btintel_pcie_top *r = &data->top;
+	unsigned long now, remaining;
+
+	if (!wait_for_completion_timeout(&r->reply,
+					 msecs_to_jiffies(TOP_REPLY_MS)))
+		return -ETIMEDOUT;
+
+	while (!btintel_top_finished(data)) {
+		scoped_guard(spinlock, &data->irq_lock) {
+			now = jiffies;
+			if (time_after_eq(now, r->deadline))
+				return -ETIMEDOUT;
+			remaining = r->deadline - now;
+		}
+		wait_event_timeout(data->gp0_wait_q,
+				   btintel_top_finished(data), remaining);
+	}
+	return 0;
+}
+
+/* Remove wakes both waits and waits for setup to clear the scratch
+ * bit before resetting the controller. A later ACK cannot
+ * shorten a role switch and duplicate messages cannot renew the deadline.
+ */
+static int btintel_pcie_top_reset(struct btintel_pcie_data *data)
+{
+	struct btintel_data *intel = hci_get_priv(data->hdev);
+	struct btintel_pcie_top *r = &data->top;
+	int err;
+
+	if (!intel->boot_addr)
+		return -EINVAL;
+	scoped_guard(spinlock, &data->irq_lock) {
+		if (test_bit(BTINTEL_PCIE_CORE_HALTED, &data->flags) ||
+		    test_bit(BTINTEL_PCIE_REMOVING, &data->flags))
+			return -ENODEV;
+		reinit_completion(&r->reply);
+		r->response = TOP_PENDING;
+		WRITE_ONCE(r->waiting, true);
+	}
+	btintel_pcie_set_reg_bits(data, BTINTEL_PCIE_CSR_FUNC_SCRATCH_CSR,
+				  BTINTEL_PCIE_TOP_SILENT_REQUEST);
+	err = btintel_send_intel_reset(data->hdev, intel->boot_addr);
+	if (!err)
+		err = btintel_top_wait(data);
+	btintel_pcie_clr_reg_bits(data, BTINTEL_PCIE_CSR_FUNC_SCRATCH_CSR,
+				  BTINTEL_PCIE_TOP_SILENT_REQUEST);
+	guard(spinlock)(&data->irq_lock);
+	WRITE_ONCE(r->waiting, false);
+	if (r->response == TOP_NACK ||
+	    test_bit(BTINTEL_PCIE_CORE_HALTED, &data->flags))
+		return -EIO;
+	return err;
+}
+
+static void btintel_pcie_queue_reset(struct btintel_pcie_data *data,
+				     enum btintel_pcie_reset_type type);
+
+static int btintel_top_setup(struct hci_dev *hdev)
+{
+	struct btintel_pcie_data *data = hci_get_drvdata(hdev);
+	bool fips_crc_failed;
+	int err;
+
+	data->top.prepare = false;
+	btintel_set_flag(hdev, INTEL_TOP_RESET);
+	err = btintel_pcie_setup_internal(hdev, &fips_crc_failed);
+	if (err == -ECANCELED && !btintel_test_flag(hdev, INTEL_TOP_RESET))
+		err = btintel_pcie_top_reset(data);
+	else
+		err = -EIO;
+	btintel_clear_flag(hdev, INTEL_TOP_RESET);
+
+	/* Drain a ROM repost before the worker can reset the device. */
+	guard(mutex)(&data->top.rx_lock);
+	if (test_bit(BTINTEL_PCIE_REMOVING, &data->flags))
+		return -ENODEV;
+	btintel_pcie_queue_reset(data, err ? BTINTEL_PCIE_IOSF_PRR_PLDR :
+				 BTINTEL_PCIE_TOP_COMPLETE);
+	return -ECANCELED;
+}
+
 static int btintel_pcie_setup(struct hci_dev *hdev)
 {
 	int err, fw_dl_retry = 0;
 	struct btintel_pcie_data *data = hci_get_drvdata(hdev);
 	bool fips_crc_failed;
 
+	guard(mutex)(&data->top.setup);
+	if (test_bit(BTINTEL_PCIE_REMOVING, &data->flags) ||
+	    test_bit(BTINTEL_PCIE_RECOVERY_IN_PROGRESS, &data->flags))
+		return -ENODEV;
+
 	/* hci_register_dev() only queues setup(), so it can run before
 	 * setup_hdev() returns. hdev is registered by now; publish it so RX
 	 * and the dump workers can use it.
 	 */
 	WRITE_ONCE(data->hdev, hdev);
+
+	if (data->top.prepare)
+		return btintel_top_setup(hdev);
 
 	btintel_pcie_fatal_err_load(data);
 
@@ -5108,6 +5298,24 @@ static int btintel_pcie_perform_pldr(struct btintel_pcie_data *data)
 	return ret;
 }
 
+/* Only the synchronous reprobe by this worker may consume the handoff.
+ * A failed probe must not turn a later bind into a TOP request.
+ */
+static bool btintel_top_claim(struct pci_dev *pdev)
+{
+	struct btintel_pcie_dev_recovery *rec;
+
+	guard(spinlock)(&btintel_pcie_recovery_lock);
+	list_for_each_entry(rec, &btintel_pcie_recovery_list, list) {
+		if (rec->top_owner == current &&
+		    !strcmp(rec->name, pci_name(pdev))) {
+			rec->top_owner = NULL;
+			return true;
+		}
+	}
+	return false;
+}
+
 /*
  * Issue a Function Level Reset and hand teardown/re-init off to the PCI
  * core via device_reprobe(), mirroring the PLDR path's contract.
@@ -5117,6 +5325,7 @@ static int btintel_pcie_perform_pldr(struct btintel_pcie_data *data)
  */
 static int btintel_pcie_perform_flr(struct btintel_pcie_data *data)
 {
+	struct btintel_pcie_dev_recovery *rec = NULL;
 	struct pci_dev *pdev = data->pdev;
 	int err;
 
@@ -5134,10 +5343,22 @@ static int btintel_pcie_perform_flr(struct btintel_pcie_data *data)
 		return err;
 	}
 
+	if (data->reset_type == BTINTEL_PCIE_TOP_PREPARE) {
+		rec = btintel_pcie_get_recovery(pdev, &data->hdev->dev);
+		if (rec) {
+			guard(spinlock)(&btintel_pcie_recovery_lock);
+			rec->top_owner = current;
+		}
+	}
+
 	/* device_reprobe() always detaches the driver first (running
 	 * .remove(), which frees 'data'), so only the result is used.
 	 */
 	btintel_pcie_reprobe(pdev, "BT");
+	if (rec) {
+		guard(spinlock)(&btintel_pcie_recovery_lock);
+		rec->top_owner = NULL;
+	}
 
 	return 0;
 }
@@ -5235,8 +5456,13 @@ static void btintel_pcie_reset_work(struct work_struct *wk)
 
 	if (data->reset_type == BTINTEL_PCIE_IOSF_PRR_PLDR)
 		err = btintel_pcie_perform_pldr(data);
-	else
+	else {
 		err = btintel_pcie_retry_flr(data);
+		if (err && (data->reset_type == BTINTEL_PCIE_TOP_PREPARE ||
+			    data->reset_type == BTINTEL_PCIE_TOP_COMPLETE) &&
+		    !test_bit(BTINTEL_PCIE_REMOVING, &data->flags))
+			err = btintel_pcie_perform_pldr(data);
+	}
 	if (err)
 		btintel_pcie_reset_complete(data);
 
@@ -5264,12 +5490,9 @@ out:
  *
  * A failed reset releases the claim after restoring the workers.
  */
-static void btintel_pcie_request_reset(struct btintel_pcie_data *data,
-				       enum btintel_pcie_reset_type type)
+static void btintel_pcie_queue_reset(struct btintel_pcie_data *data,
+				     enum btintel_pcie_reset_type type)
 {
-	if (!test_bit(BTINTEL_PCIE_SETUP_DONE, &data->flags))
-		return;
-
 	if (test_and_set_bit(BTINTEL_PCIE_RECOVERY_IN_PROGRESS, &data->flags))
 		return;
 
@@ -5280,6 +5503,13 @@ static void btintel_pcie_request_reset(struct btintel_pcie_data *data,
 		pci_dev_put(data->pdev);
 		clear_bit(BTINTEL_PCIE_RECOVERY_IN_PROGRESS, &data->flags);
 	}
+}
+
+static void btintel_pcie_request_reset(struct btintel_pcie_data *data,
+				       enum btintel_pcie_reset_type type)
+{
+	if (test_bit(BTINTEL_PCIE_SETUP_DONE, &data->flags))
+		btintel_pcie_queue_reset(data, type);
 }
 
 static void btintel_pcie_hci_reset(struct hci_dev *hdev)
@@ -5508,6 +5738,10 @@ static int btintel_pcie_probe(struct pci_dev *pdev,
 
 	data->pdev = pdev;
 
+	data->top.prepare = btintel_top_claim(pdev);
+	mutex_init(&data->top.setup);
+	mutex_init(&data->top.rx_lock);
+	init_completion(&data->top.reply);
 	spin_lock_init(&data->irq_lock);
 	spin_lock_init(&data->hci_rx_lock);
 	spin_lock_init(&data->ipc_lock);
@@ -5634,6 +5868,15 @@ static void btintel_pcie_remove(struct pci_dev *pdev)
 		return;
 	}
 
+	scoped_guard(spinlock, &data->irq_lock) {
+		set_bit(BTINTEL_PCIE_REMOVING, &data->flags);
+		complete(&data->top.reply);
+		wake_up(&data->gp0_wait_q);
+	}
+	/* Let setup clear the scratch bit before tearing down IRQs. */
+	mutex_lock(&data->top.setup);
+	mutex_unlock(&data->top.setup);
+
 	/* Permanently block all dump triggers and drain the workers before
 	 * tearing down. Must run before disable_work_sync(&reset_work) so
 	 * the disable counters stay >= 1 even after reset_work()'s
@@ -5655,10 +5898,6 @@ static void btintel_pcie_remove(struct pci_dev *pdev)
 	 * pci_dev reference that it owned.
 	 */
 	if (current_work() != &data->reset_work) {
-		/* Tell a running reset_work to stop retrying the device lock
-		 * that remove() holds.
-		 */
-		set_bit(BTINTEL_PCIE_REMOVING, &data->flags);
 		if (disable_work_sync(&data->reset_work))
 			pci_dev_put(pdev);
 	}
