@@ -3525,28 +3525,56 @@ void hci_conn_tx_dequeue(struct hci_conn *conn)
 	kfree_skb(skb);
 }
 
-u8 *hci_conn_key_enc_size(struct hci_conn *conn)
+u8 hci_conn_key_enc_size(struct hci_conn *conn)
 {
 	if (conn->type == ACL_LINK) {
 		struct link_key *key;
+		u8 pin_len;
 
+		rcu_read_lock();
 		key = hci_find_link_key(conn->hdev, &conn->dst);
-		if (!key)
-			return NULL;
+		pin_len = key ? key->pin_len : 0;
+		rcu_read_unlock();
 
-		return &key->pin_len;
+		return pin_len;
+	} else if (conn->type == LE_LINK) {
+		struct smp_ltk *ltk;
+		u8 enc_size;
+
+		rcu_read_lock();
+		ltk = hci_find_ltk(conn->hdev, &conn->dst, conn->dst_type,
+				   conn->role);
+		enc_size = ltk ? ltk->enc_size : 0;
+		rcu_read_unlock();
+
+		return enc_size;
+	}
+
+	return 0;
+}
+
+void hci_conn_set_key_enc_size(struct hci_conn *conn, u8 enc_size)
+{
+	struct hci_dev *hdev = conn->hdev;
+
+	if (conn->type == ACL_LINK) {
+		struct link_key *key;
+
+		mutex_lock(&hdev->link_keys_lock);
+		key = hci_find_link_key(hdev, &conn->dst);
+		if (key)
+			key->pin_len = enc_size;
+		mutex_unlock(&hdev->link_keys_lock);
 	} else if (conn->type == LE_LINK) {
 		struct smp_ltk *ltk;
 
-		ltk = hci_find_ltk(conn->hdev, &conn->dst, conn->dst_type,
+		mutex_lock(&hdev->ltks_lock);
+		ltk = hci_find_ltk(hdev, &conn->dst, conn->dst_type,
 				   conn->role);
-		if (!ltk)
-			return NULL;
-
-		return &ltk->enc_size;
+		if (ltk)
+			ltk->enc_size = enc_size;
+		mutex_unlock(&hdev->ltks_lock);
 	}
-
-	return NULL;
 }
 
 int hci_ethtool_ts_info(unsigned int index, int sk_proto,
