@@ -2959,18 +2959,7 @@ static int hci_pause_advertising_sync(struct hci_dev *hdev)
 
 	bt_dev_dbg(hdev, "Pausing directed advertising");
 
-	/* Stop directed advertising */
 	old_state = hci_dev_test_flag(hdev, HCI_ADVERTISING);
-	if (old_state) {
-		/* When discoverable timeout triggers, then just make sure
-		 * the limited discoverable flag is cleared. Even in the case
-		 * of a timeout triggered from general discoverable, it is
-		 * safe to unconditionally clear the flag.
-		 */
-		hci_dev_clear_flag(hdev, HCI_LIMITED_DISCOVERABLE);
-		hci_dev_clear_flag(hdev, HCI_DISCOVERABLE);
-		hdev->discov_timeout = 0;
-	}
 
 	bt_dev_dbg(hdev, "Pausing advertising instances");
 
@@ -3028,7 +3017,14 @@ static int hci_resume_advertising_sync(struct hci_dev *hdev)
 
 	bt_dev_dbg(hdev, "Resuming advertising instances");
 
+	/* A discoverable timeout while paused can leave the identity
+	 * address programmed even though the cached RPA is still valid.
+	 */
+	if (hdev->adv_addr_update)
+		hci_dev_set_flag(hdev, HCI_RPA_EXPIRED);
+
 	if (ext_adv_capable(hdev)) {
+		bool global = hci_dev_test_and_clear_flag(hdev, HCI_LE_ADV_0);
 		u8 ids[U8_MAX];
 		size_t i, n;
 
@@ -3036,21 +3032,36 @@ static int hci_resume_advertising_sync(struct hci_dev *hdev)
 
 		/* Call for each tracked instance to be re-enabled */
 		for (i = 0; i < n; i++) {
-			err = hci_enable_ext_advertising_sync(hdev,
-							      ids[i]);
-			if (!err)
+			int ret;
+
+			/* Instance 1 shares handle 0 with global advertising
+			 * on controllers supporting only one set.
+			 */
+			if (global && hdev->le_num_of_adv_sets == 1 && ids[i] == 1)
 				continue;
+
+			ret = hci_enable_ext_advertising_sync(hdev, ids[i]);
+			if (!ret)
+				continue;
+
+			if (!err)
+				err = ret;
 
 			/* If the instance cannot be resumed remove it */
 			hci_remove_ext_adv_instance_sync(hdev, ids[i],
 							 NULL);
 		}
 
-		/* If current advertising instance is set to instance 0x00
-		 * then we need to re-enable it.
-		 */
-		if (hci_dev_test_and_clear_flag(hdev, HCI_LE_ADV_0))
-			err = hci_enable_ext_advertising_sync(hdev, 0x00);
+		if (global) {
+			int ret;
+
+			if (hdev->adv_addr_update)
+				ret = hci_start_ext_adv_sync(hdev, 0x00);
+			else
+				ret = hci_enable_ext_advertising_sync(hdev, 0x00);
+			if (!err)
+				err = ret;
+		}
 	} else if (hdev->cur_adv_instance) {
 		/* Schedule for most recent instance to be restarted and begin
 		 * the software rotation loop
@@ -3066,7 +3077,7 @@ static int hci_resume_advertising_sync(struct hci_dev *hdev)
 		err = hci_start_adv_sync(hdev, 0x00);
 	}
 
-	hdev->advertising_paused = false;
+	hdev->adv_addr_update = false;
 
 	return err;
 }
@@ -6286,6 +6297,8 @@ int hci_dev_close_sync(struct hci_dev *hdev)
 	flush_work(&hdev->tx_work);
 	flush_work(&hdev->rx_work);
 
+	cancel_delayed_work_sync(&hdev->discov_off);
+	hdev->adv_addr_update = false;
 	if (hdev->discov_timeout > 0) {
 		hdev->discov_timeout = 0;
 		hci_dev_clear_flag(hdev, HCI_DISCOVERABLE);
@@ -6885,6 +6898,11 @@ int hci_update_discoverable_sync(struct hci_dev *hdev)
 		 * address in limited privacy mode.
 		 */
 		if (hci_dev_test_flag(hdev, HCI_LIMITED_PRIVACY)) {
+			if (hdev->advertising_paused) {
+				hdev->adv_addr_update = true;
+				return 0;
+			}
+
 			if (ext_adv_capable(hdev))
 				err = hci_start_ext_adv_sync(hdev, 0x00);
 			else
@@ -6897,6 +6915,12 @@ int hci_update_discoverable_sync(struct hci_dev *hdev)
 
 static int update_discoverable_sync(struct hci_dev *hdev, void *data)
 {
+	if (hdev->suspended) {
+		if (hdev->advertising_paused)
+			hdev->adv_addr_update = true;
+		return 0;
+	}
+
 	return hci_update_discoverable_sync(hdev);
 }
 
@@ -7264,8 +7288,12 @@ int hci_suspend_sync(struct hci_dev *hdev)
 	if (hdev->suspended)
 		return 0;
 
-	/* Mark device as suspended */
+	/* Block Set Discoverable before cancelling its timer. */
+	hci_dev_lock(hdev);
 	hdev->suspended = true;
+	hci_dev_unlock(hdev);
+
+	mgmt_expire_discoverable_sync(hdev);
 
 	/* Pause discovery if not already stopped */
 	hci_pause_discovery_sync(hdev);
@@ -7382,7 +7410,9 @@ int hci_resume_sync(struct hci_dev *hdev)
 	if (!hdev->suspended)
 		return 0;
 
+	hci_dev_lock(hdev);
 	hdev->suspended = false;
+	hci_dev_unlock(hdev);
 
 	/* Restore event mask */
 	hci_set_event_mask_sync(hdev);
