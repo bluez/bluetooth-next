@@ -948,21 +948,31 @@ struct btintel_pcie_data {
 	bool		pcie_alloc_init;
 };
 
+#if IS_ENABLED(CONFIG_BT_INTEL_PCIE_KUNIT_TEST)
+#include <kunit/static_stub.h>
+#define btintel_test_redirect KUNIT_STATIC_STUB_REDIRECT
+#else
+#define btintel_test_redirect(...) do { } while (0)
+#endif
+
 static inline u32 btintel_pcie_rd_reg32(struct btintel_pcie_data *data,
 					u32 offset)
 {
+	btintel_test_redirect(btintel_pcie_rd_reg32, data, offset);
 	return ioread32(data->base_addr + offset);
 }
 
 static inline void btintel_pcie_wr_reg8(struct btintel_pcie_data *data,
 					u32 offset, u8 val)
 {
+	btintel_test_redirect(btintel_pcie_wr_reg8, data, offset, val);
 	iowrite8(val, data->base_addr + offset);
 }
 
 static inline void btintel_pcie_wr_reg32(struct btintel_pcie_data *data,
 					 u32 offset, u32 val)
 {
+	btintel_test_redirect(btintel_pcie_wr_reg32, data, offset, val);
 	iowrite32(val, data->base_addr + offset);
 }
 
@@ -971,9 +981,9 @@ static inline void btintel_pcie_set_reg_bits(struct btintel_pcie_data *data,
 {
 	u32 r;
 
-	r = ioread32(data->base_addr + offset);
+	r = btintel_pcie_rd_reg32(data, offset);
 	r |= bits;
-	iowrite32(r, data->base_addr + offset);
+	btintel_pcie_wr_reg32(data, offset, r);
 }
 
 static inline void btintel_pcie_clr_reg_bits(struct btintel_pcie_data *data,
@@ -981,9 +991,9 @@ static inline void btintel_pcie_clr_reg_bits(struct btintel_pcie_data *data,
 {
 	u32 r;
 
-	r = ioread32(data->base_addr + offset);
+	r = btintel_pcie_rd_reg32(data, offset);
 	r &= ~bits;
-	iowrite32(r, data->base_addr + offset);
+	btintel_pcie_wr_reg32(data, offset, r);
 }
 
 /* Caller must hold MAC access. The address/data register pair is accessed

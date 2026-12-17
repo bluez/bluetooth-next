@@ -4823,6 +4823,8 @@ static int btintel_pcie_setup_internal(struct hci_dev *hdev,
 	struct sk_buff *skb;
 	int err;
 
+	btintel_test_redirect(btintel_pcie_setup_internal, hdev,
+			      fips_crc_failed);
 	*fips_crc_failed = false;
 
 	BT_DBG("%s", hdev->name);
@@ -5410,6 +5412,7 @@ static int btintel_pcie_perform_pldr(struct btintel_pcie_data *data)
 	};
 	struct pci_dev *tmp = NULL;
 
+	btintel_test_redirect(btintel_pcie_perform_pldr, data);
 	bus = pdev->bus;
 	if (!bus)
 		return -ENODEV;
@@ -5522,6 +5525,7 @@ static int btintel_pcie_retry_flr(struct btintel_pcie_data *data)
 {
 	int err, i = 0;
 
+	btintel_test_redirect(btintel_pcie_retry_flr, data);
 	while ((err = btintel_pcie_perform_flr(data)) == -EAGAIN &&
 	       !test_bit(BTINTEL_PCIE_REMOVING, &data->flags) &&
 	       i++ < BTINTEL_PCIE_RESET_BUSY_RETRIES)
@@ -5632,6 +5636,12 @@ out:
 	pci_unlock_rescan_remove();
 }
 
+static bool btintel_pcie_dispatch(struct btintel_pcie_data *data)
+{
+	btintel_test_redirect(btintel_pcie_dispatch, data);
+	return queue_work(btintel_pcie_reset_wq, &data->reset_work);
+}
+
 /* Schedule a device reset of the requested type.
  *
  * BTINTEL_PCIE_RECOVERY_IN_PROGRESS serializes all reset requesters
@@ -5660,7 +5670,7 @@ static void btintel_pcie_queue_reset(struct btintel_pcie_data *data,
 	data->reset_type = type;
 
 	pci_dev_get(data->pdev);
-	if (!queue_work(btintel_pcie_reset_wq, &data->reset_work)) {
+	if (!btintel_pcie_dispatch(data)) {
 		pci_dev_put(data->pdev);
 		clear_bit(BTINTEL_PCIE_RECOVERY_IN_PROGRESS, &data->flags);
 	}
@@ -6640,3 +6650,7 @@ MODULE_AUTHOR("Tedd Ho-Jeong An <tedd.an@intel.com>");
 MODULE_DESCRIPTION("Intel Bluetooth PCIe transport driver ver " VERSION);
 MODULE_VERSION(VERSION);
 MODULE_LICENSE("GPL");
+
+#if IS_ENABLED(CONFIG_BT_INTEL_PCIE_KUNIT_TEST)
+#include "tests/btintel_pcie_kunit.c"
+#endif
