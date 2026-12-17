@@ -5523,7 +5523,17 @@ static void btintel_pcie_queue_reset(struct btintel_pcie_data *data,
 static void btintel_pcie_request_reset(struct btintel_pcie_data *data,
 				       enum btintel_pcie_reset_type type)
 {
-	if (test_bit(BTINTEL_PCIE_SETUP_DONE, &data->flags))
+	if (!test_bit(BTINTEL_PCIE_SETUP_DONE, &data->flags))
+		return;
+	if (type != BTINTEL_PCIE_TOP_PREPARE) {
+		btintel_pcie_queue_reset(data, type);
+		return;
+	}
+
+	guard(spinlock)(&data->irq_lock);
+	if (data->top.pm != TOP_AWAKE)
+		data->top.pm = TOP_DEFERRED;
+	else
 		btintel_pcie_queue_reset(data, type);
 }
 
@@ -5571,6 +5581,19 @@ static struct attribute *btintel_pcie_attrs[] = {
 
 ATTRIBUTE_GROUPS(btintel_pcie);
 
+static enum btintel_pcie_reset_type
+btintel_top_select(struct btintel_pcie_data *data, u8 code)
+{
+	u8 variant = INTEL_HW_VARIANT(data->dmp_hdr.cnvi_bt);
+
+	if (code != 0x13)
+		return BTINTEL_PCIE_IOSF_PRR_FLR;
+	if (variant >= BTINTEL_HWID_SCP2 && variant != BTINTEL_HWID_BZRIW &&
+	    data->pdev->subsystem_device == BTINTEL_PCIE_SUBSYSTEM_ID_PEP)
+		return BTINTEL_PCIE_TOP_PREPARE;
+	return BTINTEL_PCIE_IOSF_PRR_PLDR;
+}
+
 static void btintel_pcie_hw_error(struct hci_dev *hdev, u8 code)
 {
 	struct btintel_pcie_dev_recovery *rec;
@@ -5588,10 +5611,9 @@ static void btintel_pcie_hw_error(struct hci_dev *hdev, u8 code)
 	if (!rec)
 		return;
 
-	type = (code == 0x13) ? BTINTEL_PCIE_IOSF_PRR_PLDR
-			      : BTINTEL_PCIE_IOSF_PRR_FLR;
-
+	type = btintel_top_select(dev_data, code);
 	bt_dev_err(hdev, "Encountered exception err:0x%x triggering: %s", code,
+		   type == BTINTEL_PCIE_TOP_PREPARE ? "TOP" :
 		   type == BTINTEL_PCIE_IOSF_PRR_PLDR ? "PLDR" : "FLR");
 	retry_window = ktime_get_boottime_seconds() - rec->last_error;
 
@@ -6405,7 +6427,34 @@ static int btintel_pcie_thaw(struct device *dev)
 	return btintel_pcie_resume_event(dev, PMSG_THAW);
 }
 
+/* Do not enter D3 between the first FLR and the bootloader handoff.
+ * Defer a new TOP request until PM completes, including suspend abort.
+ */
+static int btintel_top_pm_prepare(struct device *dev)
+{
+	struct btintel_pcie_data *data = dev_get_drvdata(dev);
+
+	guard(spinlock)(&data->irq_lock);
+	if (data->top.prepare ||
+	    test_bit(BTINTEL_PCIE_RECOVERY_IN_PROGRESS, &data->flags))
+		return -EBUSY;
+	data->top.pm = TOP_SUSPENDED;
+	return 0;
+}
+
+static void btintel_top_pm_complete(struct device *dev)
+{
+	struct btintel_pcie_data *data = dev_get_drvdata(dev);
+
+	guard(spinlock)(&data->irq_lock);
+	if (data->top.pm == TOP_DEFERRED)
+		btintel_pcie_queue_reset(data, BTINTEL_PCIE_TOP_PREPARE);
+	data->top.pm = TOP_AWAKE;
+}
+
 static const struct dev_pm_ops btintel_pcie_pm_ops = {
+	.prepare = btintel_top_pm_prepare,
+	.complete = btintel_top_pm_complete,
 	.suspend = btintel_pcie_suspend,
 	.resume = btintel_pcie_resume,
 	.freeze = btintel_pcie_freeze,

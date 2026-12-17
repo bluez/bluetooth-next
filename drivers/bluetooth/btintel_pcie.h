@@ -13,6 +13,7 @@
 #define BTINTEL_PCIE_CSR_FUNC_CTRL_REG		(BTINTEL_PCIE_CSR_BASE + 0x024)
 #define BTINTEL_PCIE_CSR_HW_REV_REG		(BTINTEL_PCIE_CSR_BASE + 0x028)
 #define BTINTEL_PCIE_CSR_FUNC_SCRATCH_CSR	(BTINTEL_PCIE_CSR_BASE + 0x02C)
+#define BTINTEL_PCIE_SUBSYSTEM_ID_PEP		0x0012
 #define BTINTEL_PCIE_TOP_SILENT_REQUEST		BIT(9)
 #define BTINTEL_PCIE_CSR_RF_ID_REG		(BTINTEL_PCIE_CSR_BASE + 0x09C)
 #define BTINTEL_PCIE_CSR_BOOT_STAGE_REG		(BTINTEL_PCIE_CSR_BASE + 0x108)
@@ -791,6 +792,7 @@ struct btintel_pcie_top {
 	struct completion reply;
 	unsigned long deadline;
 	enum { TOP_PENDING, TOP_ACK, TOP_SWITCH, TOP_NACK } response;
+	enum { TOP_AWAKE, TOP_SUSPENDED, TOP_DEFERRED } pm;
 	bool prepare;
 	bool waiting;
 	bool fragment;
