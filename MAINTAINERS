@@ -4880,6 +4880,7 @@ T:	git git://git.kernel.org/pub/scm/linux/kernel/git/bluetooth/bluetooth.git
 T:	git git://git.kernel.org/pub/scm/linux/kernel/git/bluetooth/bluetooth-next.git
 F:	Documentation/ABI/testing/sysfs-bus-pci-drivers-btintel_pcie
 F:	Documentation/devicetree/bindings/net/bluetooth/
+F:	Documentation/networking/device_drivers/bluetooth/
 F:	drivers/bluetooth/
 
 BLUETOOTH SUBSYSTEM
