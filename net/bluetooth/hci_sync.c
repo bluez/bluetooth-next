@@ -2963,18 +2963,7 @@ static int hci_pause_advertising_sync(struct hci_dev *hdev)
 
 	bt_dev_dbg(hdev, "Pausing directed advertising");
 
-	/* Stop directed advertising */
 	old_state = hci_dev_test_flag(hdev, HCI_ADVERTISING);
-	if (old_state) {
-		/* When discoverable timeout triggers, then just make sure
-		 * the limited discoverable flag is cleared. Even in the case
-		 * of a timeout triggered from general discoverable, it is
-		 * safe to unconditionally clear the flag.
-		 */
-		hci_dev_clear_flag(hdev, HCI_LIMITED_DISCOVERABLE);
-		hci_dev_clear_flag(hdev, HCI_DISCOVERABLE);
-		hdev->discov_timeout = 0;
-	}
 
 	bt_dev_dbg(hdev, "Pausing advertising instances");
 
@@ -2999,15 +2988,18 @@ static int hci_pause_advertising_sync(struct hci_dev *hdev)
  * There are at most U8_MAX instances, with identifiers 1..U8_MAX.
  * Callers can then wait for commands without retaining list pointers.
  */
-static size_t adv_instance_list_copy(struct hci_dev *hdev, u8 *ids)
+static size_t adv_instance_list_copy(struct hci_dev *hdev, u8 *ids,
+				     bool enabled_only)
 {
 	struct adv_info *adv;
 	size_t n = 0;
 
 	hci_dev_lock(hdev);
 
-	list_for_each_entry(adv, &hdev->adv_instances, list)
-		ids[n++] = adv->instance;
+	list_for_each_entry(adv, &hdev->adv_instances, list) {
+		if (!enabled_only || adv->enabled)
+			ids[n++] = adv->instance;
+	}
 
 	hci_dev_unlock(hdev);
 
@@ -3032,29 +3024,56 @@ static int hci_resume_advertising_sync(struct hci_dev *hdev)
 
 	bt_dev_dbg(hdev, "Resuming advertising instances");
 
+	/* A discoverable timeout while paused can leave the identity
+	 * address programmed even though the cached RPA is still valid.
+	 */
+	if (hdev->adv_addr_update)
+		hci_dev_set_flag(hdev, HCI_RPA_EXPIRED);
+
 	if (ext_adv_capable(hdev)) {
+		bool global = hci_dev_test_and_clear_flag(hdev, HCI_LE_ADV_0);
 		u8 ids[U8_MAX];
 		size_t i, n;
 
-		n = adv_instance_list_copy(hdev, ids);
+		/* Program the global random address before enabling other
+		 * sets, since HCI_LE_ADV would defer LE Set Random Address.
+		 */
+		if (global) {
+			if (hdev->adv_addr_update)
+				err = hci_start_ext_adv_sync(hdev, 0x00);
+			else
+				err = hci_enable_ext_advertising_sync(hdev, 0x00);
+		}
+
+		n = adv_instance_list_copy(hdev, ids, false);
 
 		/* Call for each tracked instance to be re-enabled */
 		for (i = 0; i < n; i++) {
-			err = hci_enable_ext_advertising_sync(hdev,
-							      ids[i]);
-			if (!err)
+			int ret;
+
+			/* Instance 1 shares handle 0 with global advertising
+			 * on controllers supporting only one set.
+			 */
+			if (global && hdev->le_num_of_adv_sets == 1 && ids[i] == 1)
 				continue;
+
+			ret = hci_enable_ext_advertising_sync(hdev, ids[i]);
+			if (!ret)
+				continue;
+
+			if (!err)
+				err = ret;
 
 			/* If the instance cannot be resumed remove it */
 			hci_remove_ext_adv_instance_sync(hdev, ids[i],
 							 NULL);
 		}
 
-		/* If current advertising instance is set to instance 0x00
-		 * then we need to re-enable it.
+		/* Enabling each set records its owner for Command Complete.
+		 * Keep the global set current once all enables have finished.
 		 */
-		if (hci_dev_test_and_clear_flag(hdev, HCI_LE_ADV_0))
-			err = hci_enable_ext_advertising_sync(hdev, 0x00);
+		if (global && hci_dev_test_flag(hdev, HCI_LE_ADV_0))
+			hdev->cur_adv_instance = 0x00;
 	} else if (hdev->cur_adv_instance) {
 		/* Schedule for most recent instance to be restarted and begin
 		 * the software rotation loop
@@ -3070,7 +3089,53 @@ static int hci_resume_advertising_sync(struct hci_dev *hdev)
 		err = hci_start_adv_sync(hdev, 0x00);
 	}
 
-	hdev->advertising_paused = false;
+	hdev->adv_addr_update = false;
+
+	return err;
+}
+
+/* Refresh the global advertising address, including the random address
+ * shared with scanning. LE Set Random Address requires all sets disabled.
+ */
+int hci_update_adv_addr_sync(struct hci_dev *hdev)
+{
+	u8 ids[U8_MAX];
+	size_t i, n;
+	int err;
+
+	hci_dev_set_flag(hdev, HCI_RPA_EXPIRED);
+	if (hdev->advertising_paused) {
+		hdev->adv_addr_update = true;
+		return 0;
+	}
+
+	if (!ext_adv_capable(hdev))
+		return hci_enable_advertising_sync(hdev);
+
+	/* The single set belongs to global advertising, not instance 1. */
+	if (hdev->le_num_of_adv_sets == 1)
+		return hci_start_ext_adv_sync(hdev, 0x00);
+
+	/* Do not restart inactive instances when rotating the global RPA. */
+	n = adv_instance_list_copy(hdev, ids, true);
+	if (!n)
+		return hci_start_ext_adv_sync(hdev, 0x00);
+
+	err = hci_disable_advertising_sync(hdev);
+	if (err)
+		return err;
+
+	hci_dev_clear_flag(hdev, HCI_LE_ADV_0);
+	err = hci_start_ext_adv_sync(hdev, 0x00);
+	for (i = 0; i < n; i++) {
+		int ret = hci_enable_ext_advertising_sync(hdev, ids[i]);
+
+		if (!err)
+			err = ret;
+	}
+
+	if (hci_dev_test_flag(hdev, HCI_LE_ADV_0))
+		hdev->cur_adv_instance = 0x00;
 
 	return err;
 }
@@ -3922,7 +3987,7 @@ static int hci_powered_update_adv_sync(struct hci_dev *hdev)
 			hci_enable_advertising_sync(hdev);
 	}
 
-	n = adv_instance_list_copy(hdev, ids);
+	n = adv_instance_list_copy(hdev, ids, false);
 
 	/* Call for each tracked instance to be scheduled */
 	for (i = 0; i < n; i++)
@@ -6290,11 +6355,18 @@ int hci_dev_close_sync(struct hci_dev *hdev)
 	flush_work(&hdev->tx_work);
 	flush_work(&hdev->rx_work);
 
+	/* Wait for a timeout-only Set Discoverable which saw HCI_UP.
+	 * Its timer must be cancelled outside the lock taken by discov_off.
+	 */
+	hci_dev_lock(hdev);
+	hdev->adv_addr_update = false;
 	if (hdev->discov_timeout > 0) {
 		hdev->discov_timeout = 0;
 		hci_dev_clear_flag(hdev, HCI_DISCOVERABLE);
 		hci_dev_clear_flag(hdev, HCI_LIMITED_DISCOVERABLE);
 	}
+	hci_dev_unlock(hdev);
+	cancel_delayed_work_sync(&hdev->discov_off);
 
 	if (hci_dev_test_and_clear_flag(hdev, HCI_SERVICE_CACHE))
 		cancel_delayed_work(&hdev->service_cache);
@@ -6888,12 +6960,8 @@ int hci_update_discoverable_sync(struct hci_dev *hdev)
 		/* Discoverable mode affects the local advertising
 		 * address in limited privacy mode.
 		 */
-		if (hci_dev_test_flag(hdev, HCI_LIMITED_PRIVACY)) {
-			if (ext_adv_capable(hdev))
-				err = hci_start_ext_adv_sync(hdev, 0x00);
-			else
-				err = hci_enable_advertising_sync(hdev);
-		}
+		if (hci_dev_test_flag(hdev, HCI_LIMITED_PRIVACY))
+			err = hci_update_adv_addr_sync(hdev);
 	}
 
 	return err;
@@ -6901,7 +6969,22 @@ int hci_update_discoverable_sync(struct hci_dev *hdev)
 
 static int update_discoverable_sync(struct hci_dev *hdev, void *data)
 {
-	return hci_update_discoverable_sync(hdev);
+	int err = 0;
+
+	if (!hdev->suspended) {
+		err = hci_update_discoverable_sync(hdev);
+		if (err != -EHOSTDOWN)
+			return err;
+	}
+
+	/* Suspend can interrupt a bondable change before advertising is
+	 * paused. Refresh on resume or on the next advertising start.
+	 */
+	hci_dev_set_flag(hdev, HCI_RPA_EXPIRED);
+	if (hdev->advertising_paused || hci_dev_test_flag(hdev, HCI_LE_ADV))
+		hdev->adv_addr_update = true;
+
+	return err;
 }
 
 int hci_update_discoverable(struct hci_dev *hdev)
@@ -7268,8 +7351,12 @@ int hci_suspend_sync(struct hci_dev *hdev)
 	if (hdev->suspended)
 		return 0;
 
-	/* Mark device as suspended */
+	/* Block Set Discoverable before cancelling its timer. */
+	hci_dev_lock(hdev);
 	hdev->suspended = true;
+	hci_dev_unlock(hdev);
+
+	mgmt_expire_discoverable_sync(hdev);
 
 	/* Pause discovery if not already stopped */
 	hci_pause_discovery_sync(hdev);
@@ -7386,7 +7473,9 @@ int hci_resume_sync(struct hci_dev *hdev)
 	if (!hdev->suspended)
 		return 0;
 
+	hci_dev_lock(hdev);
 	hdev->suspended = false;
+	hci_dev_unlock(hdev);
 
 	/* Restore event mask */
 	hci_set_event_mask_sync(hdev);
