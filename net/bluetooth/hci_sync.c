@@ -6557,7 +6557,8 @@ static int hci_disconnect_sync(struct hci_dev *hdev, struct hci_conn *conn,
 		 * do the necessary cleanup.
 		 */
 		hci_dev_lock(hdev);
-		hci_conn_failed(conn, reason);
+		if (hci_conn_valid(hdev, conn))
+			hci_conn_failed(conn, reason);
 		hci_dev_unlock(hdev);
 
 		return 0;
@@ -6600,7 +6601,7 @@ static int hci_le_connect_cancel_sync(struct hci_dev *hdev,
 }
 
 static int hci_connect_cancel_sync(struct hci_dev *hdev, struct hci_conn *conn,
-				   u8 reason)
+				   u8 reason, bool *disconnected)
 {
 	if (conn->type == LE_LINK)
 		return hci_le_connect_cancel_sync(hdev, conn, reason);
@@ -6614,8 +6615,10 @@ static int hci_connect_cancel_sync(struct hci_dev *hdev, struct hci_conn *conn,
 		 * then an HCI_LE_CIS_Established event shall also be sent for
 		 * this CIS with the Status Operation Cancelled by Host (0x44).
 		 */
-		if (test_bit(HCI_CONN_CREATE_CIS, conn->flags))
+		if (test_bit(HCI_CONN_CREATE_CIS, conn->flags)) {
+			*disconnected = true;
 			return hci_disconnect_sync(hdev, conn, reason);
+		}
 
 		/* CIS with no Create CIS sent have nothing to cancel */
 		return HCI_ERROR_LOCAL_HOST_TERM;
@@ -6703,17 +6706,23 @@ static int hci_reject_conn_sync(struct hci_dev *hdev, struct hci_conn *conn,
 int hci_abort_conn_sync(struct hci_dev *hdev, struct hci_conn *conn, u8 reason)
 {
 	int err = 0;
-	u16 handle = conn->handle;
 	bool disconnect = false;
-	struct hci_conn *c;
+	bool disconnected = false;
 
 	switch (conn->state) {
 	case BT_CONNECTED:
 	case BT_CONFIG:
-		err = hci_disconnect_sync(hdev, conn, reason);
+		if (conn->type == BIS_LINK || conn->type == PA_LINK ||
+		    !HCI_CONN_HANDLE_UNSET(conn->handle)) {
+			err = hci_disconnect_sync(hdev, conn, reason);
+			disconnected = true;
+		} else {
+			disconnect = true;
+		}
 		break;
 	case BT_CONNECT:
-		err = hci_connect_cancel_sync(hdev, conn, reason);
+		err = hci_connect_cancel_sync(hdev, conn, reason,
+					      &disconnected);
 		break;
 	case BT_CONNECT2:
 		err = hci_reject_conn_sync(hdev, conn, reason);
@@ -6729,10 +6738,30 @@ int hci_abort_conn_sync(struct hci_dev *hdev, struct hci_conn *conn, u8 reason)
 	hci_dev_lock(hdev);
 
 	/* Check if the connection has been cleaned up concurrently */
-	c = hci_conn_hash_lookup_handle(hdev, handle);
-	if (!c || c != conn) {
+	if (!hci_conn_valid(hdev, conn)) {
 		err = 0;
 		goto unlock;
+	}
+
+	/* If the connection completed while cancelling or rejecting,
+	 * disconnect it now (skipping BIS/PA links which are cleaned up
+	 * directly below, and connections whose handle is still unset).
+	 */
+	if (!disconnected &&
+	    conn->type != BIS_LINK && conn->type != PA_LINK &&
+	    !HCI_CONN_HANDLE_UNSET(conn->handle) &&
+	    (conn->state == BT_CONNECTED || conn->state == BT_CONFIG ||
+	     (conn->state == BT_CONNECT && conn->type == LE_LINK &&
+	      test_bit(HCI_CONN_CANCEL, conn->flags)))) {
+		hci_conn_get(conn);
+		hci_dev_unlock(hdev);
+		err = hci_disconnect_sync(hdev, conn, reason);
+		hci_conn_put(conn);
+		hci_dev_lock(hdev);
+		if (!hci_conn_valid(hdev, conn)) {
+			err = 0;
+			goto unlock;
+		}
 	}
 
 	/* Cleanup hci_conn object if it cannot be cancelled as it
