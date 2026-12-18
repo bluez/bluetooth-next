@@ -912,6 +912,26 @@ struct mgmt_cp_load_conn_subrate {
 } __packed;
 #define MGMT_LOAD_CONN_SUBRATE_SIZE	2
 
+#define MGMT_OP_LOAD_CONN_EVENT_LEN	0x005D
+struct mgmt_cp_load_conn_event_len {
+	struct mgmt_addr_info addr;
+	__le16 min_ce_len;
+	__le16 max_ce_len;
+} __packed;
+#define MGMT_LOAD_CONN_EVENT_LEN_SIZE	11
+
+struct mgmt_rp_load_conn_event_len {
+	struct mgmt_addr_info addr;
+} __packed;
+
+#define MGMT_OP_SET_LE_INTERVAL_PREF	0x005E
+struct mgmt_cp_set_le_interval_pref {
+	struct mgmt_addr_info addr;
+	__le16 interval;
+	__le16 seconds;
+} __packed;
+#define MGMT_SET_LE_INTERVAL_PREF_SIZE	11
+
 #define MGMT_EV_CMD_COMPLETE		0x0001
 struct mgmt_ev_cmd_complete {
 	__le16	opcode;
