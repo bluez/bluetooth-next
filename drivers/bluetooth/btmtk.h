@@ -45,6 +45,59 @@
 #define MTK_BT_RESET_REG_CONNV3	0x70028610
 #define MTK_BT_READ_DEV_ID	0x70010200
 
+/* GDMA completion status. It is reached through the UHW window: a select word
+ * is written to one register and the status is then read from another. The
+ * registers and the busy bit depend on the connectivity generation (CONNV2 is
+ * CONNAC2, CONNV3 is CONNAC3), and so does the select word, except for the
+ * chips that have a value of their own.
+ */
+#define MTK_GDMA_SEL_REG_CONNV2		0x74000a0c
+#define MTK_GDMA_STA_REG_CONNV2		0x74000a08
+#define MTK_GDMA_STA_BUSY_CONNV2	BIT(2)
+#define MTK_GDMA_SEL_7961		0x00403fa9
+#define MTK_GDMA_SEL_CONNV2		0x00403ea9
+
+#define MTK_GDMA_SEL_REG_CONNV3		0x18023a0c
+#define MTK_GDMA_STA_REG_CONNV3		0x18023a10
+#define MTK_GDMA_STA_BUSY_CONNV3	BIT(30)
+#define MTK_GDMA_STA_BUSY_7935		BIT(16)
+#define MTK_GDMA_SEL_CONNV3		0xc0040900
+#define MTK_GDMA_SEL_7935		0xc0042603
+
+/* Download mode requested by a firmware section, held in the low byte of its
+ * dlmodecrctype field. In bulk mode the payload bypasses WMT framing entirely
+ * and the controller's DMA engine copies it straight into SRAM, which is far
+ * faster than feeding it through the control endpoint 250 bytes at a time.
+ */
+#define MTK_FW_DL_MODE_MASK	0xff
+#define MTK_FW_DL_MODE_WMT	0
+#define MTK_FW_DL_MODE_BULK	1
+
+/* Payload per bulk transfer, kept a multiple of 16 bytes to satisfy the
+ * controller's DMA alignment.
+ */
+#define MTK_FW_BULK_UNIT	1984
+
+/* Timeout of one bulk transfer, in milliseconds */
+#define MTK_FW_BULK_TIMEOUT	5000
+
+/* The controller does not acknowledge bulk payload, so completion is read back
+ * from a status register instead. Together these bound the wait at two seconds
+ * per section.
+ */
+#define MTK_FW_DMA_POLL_MS	20
+#define MTK_FW_DMA_POLL_MAX	100
+
+/* Grace period before the first status read, so the controller has time to
+ * take in the bulk payload it was just sent.
+ */
+#define MTK_FW_DMA_DONE_LATENCY_US	10000
+
+/* Time the controller needs after the opening WMT command of a section before
+ * it can take in bulk payload.
+ */
+#define MTK_FW_BULK_START_DELAY_MS	20
+
 /* MediaTek ISO Interface */
 #define MTK_ISO_IFNUM		2
 
@@ -167,6 +220,13 @@ enum {
 
 typedef int (*btmtk_reset_sync_func_t)(struct hci_dev *, void *);
 
+/* Writes an unframed byte stream to the transport. @buf must be suitable for
+ * DMA, so a caller holding firmware data has to stage it in a kmalloc'd buffer
+ * first. Transports without such a path leave this NULL, which keeps firmware
+ * download on the WMT packet route.
+ */
+typedef int (*btmtk_bulk_out_func_t)(struct hci_dev *hdev, void *buf, int len);
+
 struct btmtk_coredump_info {
 	const char *driver_name;
 	u32 fw_version;
@@ -179,6 +239,7 @@ struct btmtk_data {
 	unsigned long flags;
 	u32 dev_id;
 	btmtk_reset_sync_func_t reset_sync;
+	btmtk_bulk_out_func_t bulk_out;
 	struct btmtk_coredump_info cd_info;
 
 	struct usb_device *udev;
@@ -205,6 +266,7 @@ int btmtk_set_bdaddr(struct hci_dev *hdev, const bdaddr_t *bdaddr);
 
 int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 			      wmt_cmd_sync_func_t wmt_cmd_sync,
+			      btmtk_bulk_out_func_t bulk_out,
 			      u32 dev_id);
 
 int btmtk_setup_firmware(struct hci_dev *hdev, const char *fwname,
@@ -231,6 +293,8 @@ int btmtk_usb_resume(struct hci_dev *hdev);
 
 int btmtk_usb_suspend(struct hci_dev *hdev);
 
+int btmtk_usb_submit_wait(struct hci_dev *hdev, struct urb *urb, int timeout);
+
 int btmtk_usb_setup(struct hci_dev *hdev);
 
 int btmtk_usb_shutdown(struct hci_dev *hdev);
@@ -247,6 +311,7 @@ static inline int btmtk_set_bdaddr(struct hci_dev *hdev,
 static inline int btmtk_setup_firmware_79xx(struct hci_dev *hdev,
 					    const char *fwname,
 					    wmt_cmd_sync_func_t wmt_cmd_sync,
+					    btmtk_bulk_out_func_t bulk_out,
 					    u32 dev_id)
 {
 	return -EOPNOTSUPP;
@@ -302,6 +367,12 @@ static inline int btmtk_usb_resume(struct hci_dev *hdev)
 }
 
 static inline int btmtk_usb_suspend(struct hci_dev *hdev)
+{
+	return -EOPNOTSUPP;
+}
+
+static inline int btmtk_usb_submit_wait(struct hci_dev *hdev, struct urb *urb,
+					int timeout)
 {
 	return -EOPNOTSUPP;
 }

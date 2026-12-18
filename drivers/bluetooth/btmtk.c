@@ -68,6 +68,44 @@ struct btmtk_section_map {
 	};
 } __packed;
 
+/* Per-device settings for waiting on a bulk download. Before every read of
+ * @status_reg, @trigger_val is written to @trigger_reg; the controller clears
+ * @busy in @status_reg once it has consumed the payload.
+ */
+struct btmtk_fw_dma_regs {
+	u32 dev_id;
+	u32 trigger_reg;
+	u32 trigger_val;
+	u32 status_reg;
+	u32 busy;
+	/* Time the firmware needs to process the payload after the closing WMT
+	 * command, which is not reported by any event.
+	 */
+	u32 end_settle_ms;
+};
+
+static const struct btmtk_fw_dma_regs btmtk_fw_dma_table[] = {
+	{ 0x7961, MTK_GDMA_SEL_REG_CONNV2, MTK_GDMA_SEL_7961,
+	  MTK_GDMA_STA_REG_CONNV2, MTK_GDMA_STA_BUSY_CONNV2, 20 },
+	{ 0x7922, MTK_GDMA_SEL_REG_CONNV2, MTK_GDMA_SEL_CONNV2,
+	  MTK_GDMA_STA_REG_CONNV2, MTK_GDMA_STA_BUSY_CONNV2, 200 },
+	{ 0x7925, MTK_GDMA_SEL_REG_CONNV3, MTK_GDMA_SEL_CONNV3,
+	  MTK_GDMA_STA_REG_CONNV3, MTK_GDMA_STA_BUSY_CONNV3, 200 },
+	{ 0x7935, MTK_GDMA_SEL_REG_CONNV3, MTK_GDMA_SEL_7935,
+	  MTK_GDMA_STA_REG_CONNV3, MTK_GDMA_STA_BUSY_7935, 200 },
+};
+
+static const struct btmtk_fw_dma_regs *btmtk_fw_dma_find(u32 dev_id)
+{
+	int i;
+
+	for (i = 0; i < ARRAY_SIZE(btmtk_fw_dma_table); i++)
+		if (btmtk_fw_dma_table[i].dev_id == dev_id)
+			return &btmtk_fw_dma_table[i];
+
+	return NULL;
+}
+
 #if IS_ENABLED(CONFIG_BT_HCIBTUSB_MTK)
 static void btmtk_usb_sync_complete(struct urb *urb)
 {
@@ -78,8 +116,7 @@ static void btmtk_usb_sync_complete(struct urb *urb)
  * btmtk_usb_suspend() poisons, so a transfer started from the setup callback
  * is either killed or refused instead of racing with the system suspend.
  */
-static int btmtk_usb_submit_wait(struct hci_dev *hdev, struct urb *urb,
-				 int timeout)
+int btmtk_usb_submit_wait(struct hci_dev *hdev, struct urb *urb, int timeout)
 {
 	struct btmtk_data *data = hci_get_priv(hdev);
 	DECLARE_COMPLETION_ONSTACK(done);
@@ -102,6 +139,7 @@ static int btmtk_usb_submit_wait(struct hci_dev *hdev, struct urb *urb,
 
 	return urb->status;
 }
+EXPORT_SYMBOL_GPL(btmtk_usb_submit_wait);
 
 static int btmtk_usb_ctrl_msg(struct hci_dev *hdev, u8 request, u8 type,
 			      u16 value, u16 index, void *buf, u16 len,
@@ -190,6 +228,134 @@ static int btmtk_usb_uhw_reg_read(struct hci_dev *hdev, u32 reg, u32 *val)
 	bt_dev_dbg(hdev, "reg=%x, value=0x%08x", reg, *val);
 
 	return 0;
+}
+
+static int btmtk_fw_dma_wait(struct hci_dev *hdev,
+			     const struct btmtk_fw_dma_regs *regs)
+{
+	u32 val = 0;
+	int i, err;
+
+	usleep_range(MTK_FW_DMA_DONE_LATENCY_US,
+		     MTK_FW_DMA_DONE_LATENCY_US + 1000);
+
+	for (i = 0; i < MTK_FW_DMA_POLL_MAX; i++) {
+		err = btmtk_usb_uhw_reg_write(hdev, regs->trigger_reg,
+					      regs->trigger_val);
+		if (err < 0)
+			return err;
+
+		err = btmtk_usb_uhw_reg_read(hdev, regs->status_reg, &val);
+		if (err < 0)
+			return err;
+
+		if (!(val & regs->busy))
+			return 0;
+
+		msleep(MTK_FW_DMA_POLL_MS);
+	}
+
+	bt_dev_err(hdev, "Firmware DMA did not settle, status 0x%08x", val);
+
+	return -ETIMEDOUT;
+}
+
+/* Hand one firmware section to the controller over the bulk endpoint. The
+ * payload carries no framing of its own, so the section is only complete once
+ * the DMA engine reports idle and the trailing WMT command has been accepted.
+ */
+static int btmtk_fw_send_bulk(struct hci_dev *hdev,
+			      wmt_cmd_sync_func_t wmt_cmd_sync,
+			      btmtk_bulk_out_func_t bulk_out,
+			      const struct btmtk_fw_dma_regs *regs,
+			      const u8 *fw_data, u32 dl_size)
+{
+	struct btmtk_data *data = hci_get_priv(hdev);
+	struct btmtk_hci_wmt_params wmt_params;
+	u32 sent_len;
+	u32 status = 0;
+	void *stage;
+	int err;
+
+	/* The transfers and register polling below take no PM reference of
+	 * their own, so keep the interface from autosuspending meanwhile.
+	 */
+	err = usb_autopm_get_interface(data->intf);
+	if (err < 0)
+		return err;
+
+	/* The event for the opening WMT command only confirms it was received;
+	 * sending payload before the controller is ready for it can make the
+	 * firmware fault.
+	 */
+	msleep(MTK_FW_BULK_START_DELAY_MS);
+
+	/* The firmware image is not guaranteed to be DMA capable, so each
+	 * burst is copied into a buffer that is.
+	 */
+	stage = kmalloc(MTK_FW_BULK_UNIT, GFP_KERNEL);
+	if (!stage) {
+		err = -ENOMEM;
+		goto err_put;
+	}
+
+	while (dl_size > 0) {
+		sent_len = min_t(u32, MTK_FW_BULK_UNIT, dl_size);
+		memcpy(stage, fw_data, sent_len);
+
+		err = bulk_out(hdev, stage, sent_len);
+		if (err < 0) {
+			bt_dev_err(hdev, "Failed to send firmware payload (%d)",
+				   err);
+			goto err_free_stage;
+		}
+
+		dl_size -= sent_len;
+		fw_data += sent_len;
+	}
+
+	err = btmtk_fw_dma_wait(hdev, regs);
+	if (err < 0)
+		goto err_free_stage;
+
+	wmt_params.op = BTMTK_WMT_PATCH_DWNLD;
+	wmt_params.flag = BTMTK_WMT_PKT_END;
+	wmt_params.dlen = 0;
+	wmt_params.data = NULL;
+	wmt_params.status = &status;
+
+	err = wmt_cmd_sync(hdev, &wmt_params);
+	if (err < 0) {
+		bt_dev_err(hdev, "Failed to close firmware section (%d)", err);
+		goto err_free_stage;
+	}
+
+	if (status == BTMTK_WMT_PATCH_PROGRESS) {
+		bt_dev_err(hdev, "Firmware section is still in progress");
+		err = -EIO;
+		goto err_free_stage;
+	}
+
+	/* The event only confirms the command was received; give the firmware
+	 * time to process the data it was just handed.
+	 */
+	msleep(regs->end_settle_ms);
+
+err_free_stage:
+	kfree(stage);
+err_put:
+	usb_autopm_put_interface(data->intf);
+
+	return err;
+}
+#else
+static int btmtk_fw_send_bulk(struct hci_dev *hdev,
+			      wmt_cmd_sync_func_t wmt_cmd_sync,
+			      btmtk_bulk_out_func_t bulk_out,
+			      const struct btmtk_fw_dma_regs *regs,
+			      const u8 *fw_data, u32 dl_size)
+{
+	return -EOPNOTSUPP;
 }
 #endif
 
@@ -333,8 +499,10 @@ EXPORT_SYMBOL_GPL(btmtk_fw_get_filename);
 
 int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 			      wmt_cmd_sync_func_t wmt_cmd_sync,
+			      btmtk_bulk_out_func_t bulk_out,
 			      u32 dev_id)
 {
+	const struct btmtk_fw_dma_regs *dma_regs = NULL;
 	struct btmtk_hci_wmt_params wmt_params;
 	struct btmtk_patch_header *hdr;
 	struct btmtk_section_map *sectionmap;
@@ -344,7 +512,10 @@ int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 	int err, dlen, i, status;
 	u8 flag, first_block, retry;
 	u32 section_num, dl_size, section_offset;
-	u8 cmd[64];
+	u8 cmd[64], dl_mode;
+
+	if (bulk_out)
+		dma_regs = btmtk_fw_dma_find(dev_id);
 
 	err = request_firmware(&fw, fwname, &hdev->dev);
 	if (err < 0) {
@@ -388,9 +559,20 @@ int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 			if (err < 0)
 				goto err_release_fw;
 
+			/* Take the bulk route only when the section asks for
+			 * it and the transport can carry it; the controller
+			 * has to be told which one is coming before any
+			 * payload is sent.
+			 */
+			dl_mode = MTK_FW_DL_MODE_WMT;
+			if (dma_regs &&
+			    (le32_to_cpu(sectionmap->bin_info_spec.dlmodecrctype) &
+			     MTK_FW_DL_MODE_MASK) == MTK_FW_DL_MODE_BULK)
+				dl_mode = MTK_FW_DL_MODE_BULK;
+
 			retry = 20;
 			while (retry > 0) {
-				cmd[0] = 0; /* 0 means legacy dl mode. */
+				cmd[0] = dl_mode;
 				memcpy(cmd + 1,
 				       fw_ptr + MTK_FW_ROM_PATCH_HEADER_SIZE +
 				       MTK_FW_ROM_PATCH_GD_SIZE +
@@ -433,6 +615,17 @@ int btmtk_setup_firmware_79xx(struct hci_dev *hdev, const char *fwname,
 			}
 
 			fw_ptr += section_offset;
+
+			if (dl_mode == MTK_FW_DL_MODE_BULK) {
+				err = btmtk_fw_send_bulk(hdev, wmt_cmd_sync,
+							 bulk_out, dma_regs,
+							 fw_ptr, dl_size);
+				if (err < 0)
+					goto err_release_fw;
+
+				goto next_section;
+			}
+
 			wmt_params.op = BTMTK_WMT_PATCH_DWNLD;
 
 			while (dl_size > 0) {
@@ -1993,9 +2186,13 @@ int btmtk_usb_setup(struct hci_dev *hdev)
 
 		err = btmtk_setup_firmware_79xx(hdev, fw_bin_name,
 						btmtk_usb_hci_wmt_sync,
-						dev_id);
+						btmtk_data->bulk_out, dev_id);
 		if (err < 0) {
-			/* retry once if setup firmware error */
+			/* retry once if setup firmware error. The reset
+			 * re-probes the device, so the limit is per probe. A
+			 * failed bulk download is deliberately handled the
+			 * same way as a failed WMT one.
+			 */
 			if (!test_and_set_bit(BTMTK_FIRMWARE_DL_RETRY, &btmtk_data->flags))
 				btmtk_reset_sync(hdev);
 			bt_dev_err(hdev, "Failed to set up firmware (%d)", err);

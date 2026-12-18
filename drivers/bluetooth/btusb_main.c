@@ -3173,6 +3173,37 @@ static inline bool is_direct_child_of_root_hub(struct usb_device *udev)
 	return udev->parent == udev->bus->root_hub;
 }
 
+/* Write an unframed byte stream to the bulk OUT endpoint. Firmware payload is
+ * consumed directly by the controller's DMA engine, so this must not pick up
+ * the H:4 frame type that alloc_bulk_urb() prepends in Bulk Serialization
+ * Mode. @buf is required to be DMA capable.
+ */
+static int btusb_mtk_bulk_out(struct hci_dev *hdev, void *buf, int len)
+{
+	struct btusb_data *data = hci_get_drvdata(hdev);
+	struct urb *urb;
+	unsigned int pipe;
+	int err;
+
+	if (!data->bulk_tx_ep)
+		return -ENODEV;
+
+	urb = usb_alloc_urb(0, GFP_KERNEL);
+	if (!urb)
+		return -ENOMEM;
+
+	pipe = usb_sndbulkpipe(data->udev, data->bulk_tx_ep->bEndpointAddress);
+	usb_fill_bulk_urb(urb, data->udev, pipe, buf, len, NULL, NULL);
+
+	err = btmtk_usb_submit_wait(hdev, urb, MTK_FW_BULK_TIMEOUT);
+	if (!err && urb->actual_length != len)
+		err = -EIO;
+
+	usb_free_urb(urb);
+
+	return err;
+}
+
 static int btusb_mtk_setup(struct hci_dev *hdev)
 {
 	struct btusb_data *data = hci_get_drvdata(hdev);
@@ -3187,6 +3218,7 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
 	btmtk_data->udev = data->udev;
 	btmtk_data->ctrl_anchor = &data->ctrl_anchor;
 	btmtk_data->reset_sync = btusb_mtk_reset;
+	btmtk_data->bulk_out = btusb_mtk_bulk_out;
 
 	/* Claim ISO data interface and endpoint */
 	if (!test_bit(BTMTK_ISOPKT_OVER_INTR, &btmtk_data->flags)) {
