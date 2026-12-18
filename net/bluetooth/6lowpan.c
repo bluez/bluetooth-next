@@ -440,7 +440,9 @@ static int setup_header(struct sk_buff *skb, struct net_device *netdev,
 		status = 1;
 	}
 
-	lowpan_header_compress(skb, netdev, daddr, dev->netdev->dev_addr);
+	err = lowpan_header_compress(skb, netdev, daddr, dev->netdev->dev_addr);
+	if (err)
+		return err;
 
 	err = dev_hard_header(skb, netdev, ETH_P_IPV6, NULL, NULL, 0);
 	if (err < 0)
@@ -544,6 +546,12 @@ static netdev_tx_t bt_xmit(struct sk_buff *skb, struct net_device *netdev)
 	skb = skb_unclone_full(skb, GFP_ATOMIC);
 	if (!skb)
 		return NET_XMIT_DROP;
+
+	if (!pskb_may_pull(skb, skb_network_offset(skb) +
+			    sizeof(struct ipv6hdr))) {
+		kfree_skb(skb);
+		return NET_XMIT_DROP;
+	}
 
 	/* Return values from setup_header()
 	 *  <0 - error, packet is dropped
