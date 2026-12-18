@@ -4646,6 +4646,9 @@ static int btusb_probe(struct usb_interface *intf,
 
 	if (IS_ENABLED(CONFIG_BT_HCIBTUSB_MTK) &&
 	    (id->driver_info & BTUSB_MEDIATEK)) {
+		struct btmtk_data *btmtk_data = hci_get_priv(hdev);
+
+		init_usb_anchor(&btmtk_data->setup_anchor);
 		hdev->setup = btusb_mtk_setup;
 		hdev->shutdown = btusb_mtk_shutdown;
 		hdev->manufacturer = 70;

@@ -8,6 +8,7 @@
 #include <linux/iopoll.h>
 #include <linux/overflow.h>
 #include <linux/string.h>
+#include <linux/suspend.h>
 #include <linux/unaligned.h>
 
 #include <net/bluetooth/bluetooth.h>
@@ -68,43 +69,118 @@ struct btmtk_section_map {
 } __packed;
 
 #if IS_ENABLED(CONFIG_BT_HCIBTUSB_MTK)
-static int btmtk_usb_uhw_reg_write(struct hci_dev *hdev, u32 reg, u32 val)
+static void btmtk_usb_sync_complete(struct urb *urb)
+{
+	complete(urb->context);
+}
+
+/* Submit @urb and wait for it. The URB is kept on setup_anchor, which
+ * btmtk_usb_suspend() poisons, so a transfer started from the setup callback
+ * is either killed or refused instead of racing with the system suspend.
+ */
+static int btmtk_usb_submit_wait(struct hci_dev *hdev, struct urb *urb,
+				 int timeout)
 {
 	struct btmtk_data *data = hci_get_priv(hdev);
-	int pipe, err;
-	void *buf;
+	DECLARE_COMPLETION_ONSTACK(done);
+	int err;
 
-	buf = kzalloc(4, GFP_KERNEL);
-	if (!buf)
-		return -ENOMEM;
+	urb->context = &done;
+	urb->complete = btmtk_usb_sync_complete;
+
+	usb_anchor_urb(urb, &data->setup_anchor);
+	err = usb_submit_urb(urb, GFP_KERNEL);
+	if (err) {
+		usb_unanchor_urb(urb);
+		return err;
+	}
+
+	if (!wait_for_completion_timeout(&done, msecs_to_jiffies(timeout))) {
+		usb_kill_urb(urb);
+		return -ETIMEDOUT;
+	}
+
+	return urb->status;
+}
+
+static int btmtk_usb_ctrl_msg(struct hci_dev *hdev, u8 request, u8 type,
+			      u16 value, u16 index, void *buf, u16 len,
+			      int timeout)
+{
+	struct btmtk_data *data = hci_get_priv(hdev);
+	bool in = type & USB_DIR_IN;
+	struct usb_ctrlrequest *setup;
+	struct urb *urb;
+	void *xfer;
+	int pipe, err;
+
+	urb = usb_alloc_urb(0, GFP_KERNEL);
+	setup = kmalloc_obj(*setup);
+	xfer = kmalloc(len, GFP_KERNEL);
+	if (!urb || !setup || !xfer) {
+		err = -ENOMEM;
+		goto out;
+	}
+
+	setup->bRequestType = type;
+	setup->bRequest = request;
+	setup->wValue = cpu_to_le16(value);
+	setup->wIndex = cpu_to_le16(index);
+	setup->wLength = cpu_to_le16(len);
+
+	if (in)
+		pipe = usb_rcvctrlpipe(data->udev, 0);
+	else
+		pipe = usb_sndctrlpipe(data->udev, 0);
+
+	if (!in)
+		memcpy(xfer, buf, len);
+
+	usb_fill_control_urb(urb, data->udev, pipe, (u8 *)setup, xfer, len,
+			     NULL, NULL);
+
+	err = btmtk_usb_submit_wait(hdev, urb, timeout);
+	if (err)
+		goto out;
+
+	if (urb->actual_length != len) {
+		err = -EREMOTEIO;
+		goto out;
+	}
+
+	if (in)
+		memcpy(buf, xfer, len);
+out:
+	kfree(xfer);
+	kfree(setup);
+	usb_free_urb(urb);
+
+	return err;
+}
+
+static int btmtk_usb_uhw_reg_write(struct hci_dev *hdev, u32 reg, u32 val)
+{
+	u8 buf[sizeof(u32)];
+	int err;
 
 	put_unaligned_le32(val, buf);
 
-	pipe = usb_sndctrlpipe(data->udev, 0);
-	err = usb_control_msg(data->udev, pipe, 0x02,
-			      0x5E,
-			      reg >> 16, reg & 0xffff,
-			      buf, 4, USB_CTRL_SET_TIMEOUT);
+	err = btmtk_usb_ctrl_msg(hdev, 0x02, 0x5E, reg >> 16, reg & 0xffff,
+				 buf, sizeof(buf), USB_CTRL_SET_TIMEOUT);
 	if (err < 0)
 		bt_dev_err(hdev, "Failed to write uhw reg(%d)", err);
-
-	kfree(buf);
 
 	return err;
 }
 
 static int btmtk_usb_uhw_reg_read(struct hci_dev *hdev, u32 reg, u32 *val)
 {
-	struct btmtk_data *data = hci_get_priv(hdev);
 	u8 buf[sizeof(u32)];
 	int err;
 
 	*val = 0;
-	err = usb_control_msg_recv(data->udev, 0, 0x01,
-				   0xDE,
-				   reg >> 16, reg & 0xffff,
-				   buf, sizeof(buf), USB_CTRL_GET_TIMEOUT,
-				   GFP_KERNEL);
+	err = btmtk_usb_ctrl_msg(hdev, 0x01, 0xDE, reg >> 16, reg & 0xffff,
+				 buf, sizeof(buf), USB_CTRL_GET_TIMEOUT);
 	if (err) {
 		bt_dev_err(hdev, "Failed to read uhw reg(%d)", err);
 		return err;
@@ -910,16 +986,13 @@ static int btmtk_usb_func_query(struct hci_dev *hdev)
 
 static int btmtk_usb_reg_read(struct hci_dev *hdev, u32 reg, u32 *val)
 {
-	struct btmtk_data *data = hci_get_priv(hdev);
 	u8 buf[sizeof(u32)];
 	int err;
 
 	*val = 0;
-	err = usb_control_msg_recv(data->udev, 0, 0x63,
-				   USB_TYPE_VENDOR | USB_DIR_IN,
-				   reg >> 16, reg & 0xffff,
-				   buf, sizeof(buf), USB_CTRL_GET_TIMEOUT,
-				   GFP_KERNEL);
+	err = btmtk_usb_ctrl_msg(hdev, 0x63, USB_TYPE_VENDOR | USB_DIR_IN,
+				 reg >> 16, reg & 0xffff, buf, sizeof(buf),
+				 USB_CTRL_GET_TIMEOUT);
 	if (err < 0)
 		return err;
 
@@ -1741,6 +1814,13 @@ static int btmtk_usb_isointf_init(struct hci_dev *hdev)
 	struct sk_buff *skb;
 	int err;
 
+	/* Setup is not waited for by a system suspend, and the interface
+	 * change and the URB below must not reach a device that is going to
+	 * sleep.
+	 */
+	if (pm_suspend_in_progress())
+		return -EBUSY;
+
 	spin_lock_init(&btmtk_data->isorxlock);
 
 	err = __set_mtk_intr_interface(hdev);
@@ -1773,6 +1853,8 @@ int btmtk_usb_resume(struct hci_dev *hdev)
 	 */
 	struct btmtk_data *btmtk_data = hci_get_priv(hdev);
 
+	usb_unpoison_anchored_urbs(&btmtk_data->setup_anchor);
+
 	/* Resubmit urb for iso data transmission */
 	if (test_bit(BTMTK_ISOPKT_RUNNING, &btmtk_data->flags)) {
 		if (btmtk_submit_intr_urb(hdev, GFP_NOIO) < 0)
@@ -1789,6 +1871,9 @@ int btmtk_usb_suspend(struct hci_dev *hdev)
 	 * when Bluetooth usb driver's suspend function is called.
 	 */
 	struct btmtk_data *btmtk_data = hci_get_priv(hdev);
+
+	/* Refuse and kill the transfers issued from the setup callback */
+	usb_poison_anchored_urbs(&btmtk_data->setup_anchor);
 
 	/* Stop urb anchor for iso data transmission */
 	if (test_bit(BTMTK_ISOPKT_RUNNING, &btmtk_data->flags))
@@ -1812,6 +1897,15 @@ int btmtk_usb_setup(struct hci_dev *hdev)
 	char fw_bin_name[64];
 	u32 fw_version = 0, fw_flavor = 0;
 	u8 param;
+
+	/* The resume hook only runs while the hci device is running, so a
+	 * suspend that left the hci device down or made an earlier setup
+	 * fail would leave the anchor poisoned. During a system suspend the
+	 * state is left alone, so that a setup starting after the suspend
+	 * hook has run stays refused.
+	 */
+	if (!pm_suspend_in_progress())
+		usb_unpoison_anchored_urbs(&btmtk_data->setup_anchor);
 
 	calltime = ktime_get();
 

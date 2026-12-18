@@ -189,6 +189,7 @@ struct btmtk_data {
 	struct usb_endpoint_descriptor *isopkt_rx_ep;
 	struct usb_interface *isopkt_intf;
 	struct usb_anchor isopkt_anchor;
+	struct usb_anchor setup_anchor;
 	struct sk_buff *isopkt_skb;
 
 	/* spinlock for ISO data transmission */
