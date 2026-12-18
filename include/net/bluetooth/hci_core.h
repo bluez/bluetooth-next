@@ -787,6 +787,8 @@ struct hci_conn {
 	__u16		le_conn_min_interval;
 	__u16		le_conn_max_interval;
 	__u16		le_conn_interval;
+	__u16		le_conn_interval_pref;
+	ktime_t		le_conn_interval_pref_until;
 	__u16		le_conn_latency;
 	__u16		le_supv_timeout;
 	__u16		le_rate_interval;
@@ -1954,6 +1956,9 @@ int hci_bdaddr_list_del(struct list_head *list, bdaddr_t *bdaddr, u8 type);
 int hci_bdaddr_list_del_with_irk(struct list_head *list, bdaddr_t *bdaddr,
 				 u8 type);
 void hci_bdaddr_list_clear(struct list_head *list);
+
+void hci_conn_set_interval_pref(struct hci_conn *conn, u16 interval, u16 seconds);
+u16 hci_conn_interval_pref(struct hci_conn *conn, u16 min, u16 max);
 
 struct hci_ce_len hci_conn_get_ce_len(struct hci_conn *conn);
 int hci_ce_len_set(struct hci_dev *hdev, bdaddr_t *addr, u8 addr_type,

@@ -924,6 +924,14 @@ struct mgmt_rp_load_conn_event_len {
 	struct mgmt_addr_info addr;
 } __packed;
 
+#define MGMT_OP_SET_LE_INTERVAL_PREF	0x005E
+struct mgmt_cp_set_le_interval_pref {
+	struct mgmt_addr_info addr;
+	__le16 interval;
+	__le16 seconds;
+} __packed;
+#define MGMT_SET_LE_INTERVAL_PREF_SIZE	11
+
 #define MGMT_EV_CMD_COMPLETE		0x0001
 struct mgmt_ev_cmd_complete {
 	__le16	opcode;

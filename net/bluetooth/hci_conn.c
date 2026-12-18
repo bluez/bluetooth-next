@@ -23,6 +23,7 @@
 /* Bluetooth HCI connection handling. */
 
 #include <linux/export.h>
+#include <linux/timekeeping.h>
 #include <linux/debugfs.h>
 #include <linux/errqueue.h>
 
@@ -513,6 +514,28 @@ struct le_conn_update_data {
 	u16	to_multiplier;
 };
 
+void hci_conn_set_interval_pref(struct hci_conn *conn, u16 interval, u16 seconds)
+{
+	lockdep_assert_held(&conn->hdev->lock);
+
+	conn->le_conn_interval_pref = interval;
+	conn->le_conn_interval_pref_until =
+		ktime_add_ms(ktime_get_boottime(), (u64)seconds * MSEC_PER_SEC);
+}
+
+u16 hci_conn_interval_pref(struct hci_conn *conn, u16 min, u16 max)
+{
+	u16 interval = conn->le_conn_interval_pref;
+
+	lockdep_assert_held(&conn->hdev->lock);
+
+	if (interval && interval >= min && interval <= max &&
+	    ktime_before(ktime_get_boottime(), conn->le_conn_interval_pref_until))
+		return interval;
+
+	return 0;
+}
+
 static int le_conn_update_sync(struct hci_dev *hdev, void *data)
 {
 	struct le_conn_update_data *d = data;
@@ -520,7 +543,7 @@ static int le_conn_update_sync(struct hci_dev *hdev, void *data)
 	struct hci_conn_params *params;
 	struct hci_cp_le_conn_update cp;
 	struct hci_ce_len ce_len;
-	u16 timeout;
+	u16 preferred, timeout;
 	u8 store_hint;
 	int err;
 
@@ -536,9 +559,11 @@ static int le_conn_update_sync(struct hci_dev *hdev, void *data)
 	}
 
 	memset(&cp, 0, sizeof(cp));
+	/* Keep the peer's original bounds for storage and MGMT reporting. */
+	preferred = hci_conn_interval_pref(conn, d->min, d->max);
 	cp.handle		= cpu_to_le16(conn->handle);
-	cp.conn_interval_min	= cpu_to_le16(d->min);
-	cp.conn_interval_max	= cpu_to_le16(d->max);
+	cp.conn_interval_min	= cpu_to_le16(preferred ?: d->min);
+	cp.conn_interval_max	= cpu_to_le16(preferred ?: d->max);
 	cp.conn_latency		= cpu_to_le16(d->latency);
 	cp.supervision_timeout	= cpu_to_le16(d->to_multiplier);
 	ce_len = hci_conn_get_ce_len(conn);
