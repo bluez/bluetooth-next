@@ -654,16 +654,16 @@ int rfcomm_dlc_send(struct rfcomm_dlc *d, struct sk_buff *skb)
 		next = frag->next;
 
 		ret = rfcomm_dlc_send_frag(d, frag);
-		if (ret < 0) {
-			dev_kfree_skb_irq(frag);
-			goto unlock;
-		}
+		if (ret < 0)
+			break;
 
 		len += ret;
 	}
 
 unlock:
 	spin_unlock_irqrestore(&d->tx_queue.lock, flags);
+
+	kfree_skb_list(frag);
 
 	if (len > 0 && !test_bit(RFCOMM_TX_THROTTLED, &d->flags))
 		rfcomm_schedule();
