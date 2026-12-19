@@ -2537,15 +2537,15 @@ static bool btqcom_handle_ev_vendor(struct hci_dev *hdev, struct sk_buff *skb)
 	const struct qhci_vse_comm *vse_comm;
 	u16 vse_id;
 
-	if (skb->len < QHCI_VSE_COMM_SIZE)
+	vse_comm = skb_peek_obj(skb, struct qhci_vse_comm);
+	if (!vse_comm)
 		return false;
 
-	vse_comm = (const void *)skb->data;
 	vse_id = vse_comm->ev_class << 8 | vse_comm->ev_type;
 
 	switch (vse_id) {
 	case (QBT_EV_CLASS_DATALOG << 8) | QBT_EV_TYPE_MEMDUMP:
-		skb_pull_data(skb, QHCI_VSE_COMM_SIZE);
+		skb_pull(skb, sizeof(*vse_comm));
 		btqcom_handle_memdump(hdev, skb_get(skb));
 		return true;
 	default:
@@ -2623,8 +2623,14 @@ out_free_skb:
 /* Implements hdev->recv_vendor_pkt(). */
 static void btqcom_recv_vendor_pkt(struct hci_dev *hdev, struct sk_buff *skb)
 {
-	hci_skb_pkt_type(skb) = *(const u8 *)skb_pull_data(skb, 1);
+	const u8 *type = skb_pull_obj(skb, u8);
 
+	if (!type) {
+		kfree_skb(skb);
+		return;
+	}
+
+	hci_skb_pkt_type(skb) = *type;
 	switch (hci_skb_pkt_type(skb)) {
 	case QPERI_EVENT_PKT:
 		qperi_handle_evt(hdev, skb);
@@ -4256,11 +4262,16 @@ int btusb_qcom_send_frame(struct hci_dev *hdev, struct sk_buff *skb)
 
 	pkt_type = hci_skb_pkt_type(skb);
 	is_vendor = pkt_type == HCI_VENDOR_PKT;
-	/* an empty vendor packet has no path to reach here */
-	if (is_vendor)
-		hci_skb_pkt_type(skb) = *(const u8 *)skb_pull_data(skb, 1);
+	if (is_vendor) {
+		const u8 *type = skb_pull_obj(skb, u8);
 
-	pkt_type = hci_skb_pkt_type(skb);
+		if (!type)
+			return -EINVAL;
+
+		pkt_type = *type;
+		hci_skb_pkt_type(skb) = pkt_type;
+	}
+
 	need_lock = pkt_type == HCI_COMMAND_PKT ||
 		    pkt_type == QPERI_COMMAND_PKT;
 
