@@ -3077,9 +3077,9 @@ int iso_recv(struct hci_dev *hdev, u16 handle, struct sk_buff *skb, u16 flags)
 		}
 
 		if (ts) {
-			struct hci_iso_ts_data_hdr *hdr;
+			const struct hci_iso_ts_data_hdr *hdr;
 
-			hdr = skb_pull_data(skb, HCI_ISO_TS_DATA_HDR_SIZE);
+			hdr = skb_pull_obj(skb, struct hci_iso_ts_data_hdr);
 			if (!hdr) {
 				BT_ERR("Frame is too short (len %d)", skb->len);
 				goto drop;
@@ -3092,9 +3092,9 @@ int iso_recv(struct hci_dev *hdev, u16 handle, struct sk_buff *skb, u16 flags)
 			sn = __le16_to_cpu(hdr->sn);
 			len = __le16_to_cpu(hdr->slen);
 		} else {
-			struct hci_iso_data_hdr *hdr;
+			const struct hci_iso_data_hdr *hdr;
 
-			hdr = skb_pull_data(skb, HCI_ISO_DATA_HDR_SIZE);
+			hdr = skb_pull_obj(skb, struct hci_iso_data_hdr);
 			if (!hdr) {
 				BT_ERR("Frame is too short (len %d)", skb->len);
 				goto drop;

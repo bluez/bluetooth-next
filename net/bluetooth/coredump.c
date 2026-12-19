@@ -195,6 +195,7 @@ hdr_free:
 
 static void hci_devcd_handle_pkt_init(struct hci_dev *hdev, struct sk_buff *skb)
 {
+	const __le32 *size;
 	u32 dump_size;
 
 	if (hdev->dump.state != HCI_DEVCOREDUMP_IDLE) {
@@ -202,12 +203,13 @@ static void hci_devcd_handle_pkt_init(struct hci_dev *hdev, struct sk_buff *skb)
 		return;
 	}
 
-	if (skb->len != sizeof(dump_size)) {
+	size = skb_peek_obj(skb, __le32);
+	if (!size || skb->len != sizeof(*size)) {
 		bt_dev_dbg(hdev, "Invalid dump init pkt");
 		return;
 	}
 
-	dump_size = get_unaligned_le32(skb_pull_data(skb, 4));
+	dump_size = get_unaligned_le32(size);
 	if (!dump_size) {
 		bt_dev_err(hdev, "Zero size dump init pkt");
 		return;
@@ -237,19 +239,18 @@ static void hci_devcd_handle_pkt_skb(struct hci_dev *hdev, struct sk_buff *skb)
 static void hci_devcd_handle_pkt_pattern(struct hci_dev *hdev,
 					 struct sk_buff *skb)
 {
-	struct hci_devcoredump_skb_pattern *pattern;
+	const struct hci_devcoredump_skb_pattern *pattern;
 
 	if (hdev->dump.state != HCI_DEVCOREDUMP_ACTIVE) {
 		DBG_UNEXPECTED_STATE();
 		return;
 	}
 
-	if (skb->len != sizeof(*pattern)) {
+	pattern = skb_peek_obj(skb, struct hci_devcoredump_skb_pattern);
+	if (!pattern || skb->len != sizeof(*pattern)) {
 		bt_dev_dbg(hdev, "Invalid pattern skb");
 		return;
 	}
-
-	pattern = skb_pull_data(skb, sizeof(*pattern));
 
 	if (!hci_devcd_memset(hdev, pattern->pattern, pattern->len))
 		bt_dev_dbg(hdev, "Failed to set pattern");

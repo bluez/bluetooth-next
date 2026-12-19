@@ -193,6 +193,33 @@ struct hci_ppag_enable_cmd {
 	__le32	ppag_enable_flags;
 } __packed;
 
+#define BTINTEL_READ_FSEQ_INFO		0xfcb3
+struct btintel_rp_read_fseq_info {
+	u8	status;
+	u8	fseq_status;
+	__le32	reason;
+	__le32	global_version;
+	__le32	installed_version;
+	u8	executed[4];
+	u8	bt_top[4];
+	__le32	top_init_version;
+	__le32	cnvio_init_version;
+	__le32	mbx_wifi_file_version;
+	__le32	bt_version;
+	__le32	top_reset_address;
+	__le32	mbx_timeout;
+	__le32	mbx_ack;
+	__le32	cnvi_id;
+	__le32	cnvr_id;
+	__le32	error_handle;
+	__le32	magic_noalive;
+} __packed;
+
+struct btintel_fseq_otp {
+	__le32	version;
+	__le32	mbx_version;
+} __packed;
+
 #define BTINTEL_GET_ROM_DEBUG_INFO	0xfcde
 struct btintel_rp_get_rom_debug_info {
 	__u8	status;

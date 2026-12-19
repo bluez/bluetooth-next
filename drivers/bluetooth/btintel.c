@@ -4151,34 +4151,33 @@ EXPORT_SYMBOL_GPL(btintel_set_msft_opcode);
 
 void btintel_print_fseq_info(struct hci_dev *hdev)
 {
+	const struct btintel_rp_read_fseq_info *rp;
+	const struct btintel_fseq_otp *otp;
 	struct sk_buff *skb;
-	u8 *p;
-	u32 val;
 	const char *str;
 
-	skb = __hci_cmd_sync(hdev, 0xfcb3, 0, NULL, HCI_CMD_TIMEOUT);
+	skb = __hci_cmd_sync(hdev, BTINTEL_READ_FSEQ_INFO, 0, NULL,
+			     HCI_CMD_TIMEOUT);
 	if (IS_ERR(skb)) {
 		bt_dev_dbg(hdev, "Reading fseq status command failed (%ld)",
 			   PTR_ERR(skb));
 		return;
 	}
 
-	if (skb->len < (sizeof(u32) * 16 + 2)) {
+	rp = skb_pull_obj(skb, struct btintel_rp_read_fseq_info);
+	if (!rp) {
 		bt_dev_dbg(hdev, "Malformed packet of length %u received",
 			   skb->len);
-		kfree_skb(skb);
-		return;
+		goto out;
 	}
 
-	p = skb_pull_data(skb, 1);
-	if (*p) {
-		bt_dev_dbg(hdev, "Failed to get fseq status (0x%2.2x)", *p);
-		kfree_skb(skb);
-		return;
+	if (rp->status) {
+		bt_dev_dbg(hdev, "Failed to get fseq status (0x%2.2x)",
+			   rp->status);
+		goto out;
 	}
 
-	p = skb_pull_data(skb, 1);
-	switch (*p) {
+	switch (rp->fseq_status) {
 	case 0:
 		str = "Success";
 		break;
@@ -4193,72 +4192,50 @@ void btintel_print_fseq_info(struct hci_dev *hdev)
 		break;
 	}
 
-	if (*p) {
-		bt_dev_err(hdev, "Fseq status: %s (0x%2.2x)", str, *p);
-		kfree_skb(skb);
-		return;
+	if (rp->fseq_status) {
+		bt_dev_err(hdev, "Fseq status: %s (0x%2.2x)", str, rp->fseq_status);
+		goto out;
 	}
 
-	bt_dev_info(hdev, "Fseq status: %s (0x%2.2x)", str, *p);
+	bt_dev_info(hdev, "Fseq status: %s (0x%2.2x)", str, rp->fseq_status);
+	bt_dev_dbg(hdev, "Reason: 0x%8.8x", le32_to_cpu(rp->reason));
+	bt_dev_dbg(hdev, "Global version: 0x%8.8x",
+		   le32_to_cpu(rp->global_version));
+	bt_dev_dbg(hdev, "Installed version: 0x%8.8x",
+		   le32_to_cpu(rp->installed_version));
+	bt_dev_info(hdev, "Fseq executed: %2.2u.%2.2u.%2.2u.%2.2u",
+		    rp->executed[0], rp->executed[1], rp->executed[2],
+		    rp->executed[3]);
+	bt_dev_info(hdev, "Fseq BT Top: %2.2u.%2.2u.%2.2u.%2.2u",
+		    rp->bt_top[0], rp->bt_top[1], rp->bt_top[2], rp->bt_top[3]);
+	bt_dev_dbg(hdev, "Fseq Top init version: 0x%8.8x",
+		   le32_to_cpu(rp->top_init_version));
+	bt_dev_dbg(hdev, "Fseq Cnvio init version: 0x%8.8x",
+		   le32_to_cpu(rp->cnvio_init_version));
+	bt_dev_dbg(hdev, "Fseq MBX Wifi file version: 0x%8.8x",
+		   le32_to_cpu(rp->mbx_wifi_file_version));
+	bt_dev_dbg(hdev, "Fseq BT version: 0x%8.8x", le32_to_cpu(rp->bt_version));
+	bt_dev_dbg(hdev, "Fseq Top reset address: 0x%8.8x",
+		   le32_to_cpu(rp->top_reset_address));
+	bt_dev_dbg(hdev, "Fseq MBX timeout: 0x%8.8x", le32_to_cpu(rp->mbx_timeout));
+	bt_dev_dbg(hdev, "Fseq MBX ack: 0x%8.8x", le32_to_cpu(rp->mbx_ack));
+	bt_dev_dbg(hdev, "Fseq CNVi id: 0x%8.8x", le32_to_cpu(rp->cnvi_id));
+	bt_dev_dbg(hdev, "Fseq CNVr id: 0x%8.8x", le32_to_cpu(rp->cnvr_id));
+	bt_dev_dbg(hdev, "Fseq Error handle: 0x%8.8x",
+		   le32_to_cpu(rp->error_handle));
+	bt_dev_dbg(hdev, "Fseq Magic noalive indication: 0x%8.8x",
+		   le32_to_cpu(rp->magic_noalive));
 
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Reason: 0x%8.8x", val);
+	/* Keep the status and version information even without the OTP data. */
+	otp = skb_peek_obj(skb, struct btintel_fseq_otp);
+	if (otp) {
+		bt_dev_dbg(hdev, "Fseq OTP version: 0x%8.8x",
+			   le32_to_cpu(otp->version));
+		bt_dev_dbg(hdev, "Fseq MBX otp version: 0x%8.8x",
+			   le32_to_cpu(otp->mbx_version));
+	}
 
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Global version: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Installed version: 0x%8.8x", val);
-
-	p = skb->data;
-	skb_pull_data(skb, 4);
-	bt_dev_info(hdev, "Fseq executed: %2.2u.%2.2u.%2.2u.%2.2u", p[0], p[1],
-		    p[2], p[3]);
-
-	p = skb->data;
-	skb_pull_data(skb, 4);
-	bt_dev_info(hdev, "Fseq BT Top: %2.2u.%2.2u.%2.2u.%2.2u", p[0], p[1],
-		    p[2], p[3]);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq Top init version: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq Cnvio init version: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq MBX Wifi file version: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq BT version: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq Top reset address: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq MBX timeout: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq MBX ack: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq CNVi id: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq CNVr id: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq Error handle: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq Magic noalive indication: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq OTP version: 0x%8.8x", val);
-
-	val = get_unaligned_le32(skb_pull_data(skb, 4));
-	bt_dev_dbg(hdev, "Fseq MBX otp version: 0x%8.8x", val);
-
+out:
 	kfree_skb(skb);
 }
 EXPORT_SYMBOL_GPL(btintel_print_fseq_info);
