@@ -64,11 +64,11 @@ EXPORT_SYMBOL(hci_drv_cmd_complete);
 
 int hci_drv_process_cmd(struct hci_dev *hdev, struct sk_buff *skb)
 {
-	struct hci_drv_cmd_hdr *hdr;
+	const struct hci_drv_cmd_hdr *hdr;
 	const struct hci_drv_handler *handler = NULL;
 	u16 opcode, len, ogf, ocf;
 
-	hdr = skb_pull_data(skb, sizeof(*hdr));
+	hdr = skb_pull_obj(skb, struct hci_drv_cmd_hdr);
 	if (!hdr)
 		return -EILSEQ;
 

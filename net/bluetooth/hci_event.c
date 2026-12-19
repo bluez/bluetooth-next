@@ -8868,14 +8868,15 @@ static void hci_event_func(struct hci_dev *hdev, u8 event, struct sk_buff *skb,
 
 void hci_event_packet(struct hci_dev *hdev, struct sk_buff *skb)
 {
-	struct hci_event_hdr *hdr = (void *) skb->data;
 	hci_req_complete_t req_complete = NULL;
 	hci_req_complete_skb_t req_complete_skb = NULL;
+	const struct hci_event_hdr *hdr;
 	struct sk_buff *orig_skb = NULL;
 	u8 status = 0, event, req_evt = 0;
 	u16 opcode = HCI_OP_NOP;
 
-	if (skb->len < sizeof(*hdr)) {
+	hdr = skb_peek_obj(skb, struct hci_event_hdr);
+	if (!hdr) {
 		bt_dev_err(hdev, "Malformed HCI Event");
 		goto done;
 	}
@@ -8910,7 +8911,7 @@ void hci_event_packet(struct hci_dev *hdev, struct sk_buff *skb)
 	    event == HCI_EV_CMD_COMPLETE)
 		orig_skb = skb_clone(skb, GFP_KERNEL);
 
-	skb_pull(skb, HCI_EVENT_HDR_SIZE);
+	skb_pull(skb, sizeof(*hdr));
 
 	bt_dev_dbg(hdev, "event 0x%2.2x", event);
 
