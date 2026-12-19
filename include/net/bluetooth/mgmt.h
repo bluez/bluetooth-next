@@ -912,6 +912,13 @@ struct mgmt_cp_load_conn_subrate {
 } __packed;
 #define MGMT_LOAD_CONN_SUBRATE_SIZE	2
 
+#define MGMT_OP_UPDATE_LE_CONN_INTERVAL	0x005F
+struct mgmt_cp_update_le_conn_interval {
+	struct mgmt_addr_info addr;
+	__le16 interval;
+} __packed;
+#define MGMT_UPDATE_LE_CONN_INTERVAL_SIZE	9
+
 #define MGMT_EV_CMD_COMPLETE		0x0001
 struct mgmt_ev_cmd_complete {
 	__le16	opcode;
