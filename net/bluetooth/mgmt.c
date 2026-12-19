@@ -6279,15 +6279,26 @@ static void start_discovery_complete(struct hci_dev *hdev, void *data, int err)
 
 	bt_dev_dbg(hdev, "err %d", err);
 
-	if (err == -ECANCELED || !mgmt_pending_valid(hdev, cmd))
+	/* -ECANCELED can arrive from __mgmt_power_off() via
+	 * hci_dev_close_sync() with hdev->lock already held; power-off resets
+	 * discovery state itself.
+	 */
+	if (err == -ECANCELED)
+		return;
+
+	hci_dev_lock(hdev);
+	if (hdev->discovery.state == DISCOVERY_STARTING &&
+	    (err || mgmt_pending_valid(hdev, cmd)))
+		hci_discovery_set_state(hdev, err ? DISCOVERY_STOPPED :
+					DISCOVERY_FINDING);
+	hci_dev_unlock(hdev);
+
+	if (!mgmt_pending_valid(hdev, cmd))
 		return;
 
 	mgmt_cmd_complete(cmd->sk, cmd->hdev->id, cmd->opcode, mgmt_status(err),
 			  cmd->param, 1);
 	mgmt_pending_free(cmd);
-
-	hci_discovery_set_state(hdev, err ? DISCOVERY_STOPPED:
-				DISCOVERY_FINDING);
 }
 
 static int start_discovery_sync(struct hci_dev *hdev, void *data)
