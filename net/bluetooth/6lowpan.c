@@ -138,9 +138,9 @@ __peer_lookup_conn(struct lowpan_btle_dev *dev, struct l2cap_conn *conn)
 	return NULL;
 }
 
-static inline struct lowpan_peer *peer_lookup_dst(struct lowpan_btle_dev *dev,
-						  struct in6_addr *daddr,
-						  struct sk_buff *skb)
+static inline struct lowpan_peer *__peer_lookup_dst(struct lowpan_btle_dev *dev,
+						    struct in6_addr *daddr,
+						    struct sk_buff *skb)
 {
 	struct rt6_info *rt = dst_rt6_info(skb_dst(skb));
 	int count = atomic_read(&dev->peer_count);
@@ -173,17 +173,13 @@ static inline struct lowpan_peer *peer_lookup_dst(struct lowpan_btle_dev *dev,
 
 	BT_DBG("gw %pI6c", nexthop);
 
-	rcu_read_lock();
-
 	list_for_each_entry_rcu(peer, &dev->peers, list) {
 		BT_DBG("dst addr %pMR dst type %u ip %pI6c",
 		       &peer->chan->dst, peer->chan->dst_type,
 		       &peer->peer_addr);
 
-		if (!ipv6_addr_cmp(&peer->peer_addr, nexthop)) {
-			rcu_read_unlock();
+		if (!ipv6_addr_cmp(&peer->peer_addr, nexthop))
 			return peer;
-		}
 	}
 
 	/* use the neighbour cache for matching addresses assigned by SLAAC */
@@ -192,14 +188,11 @@ static inline struct lowpan_peer *peer_lookup_dst(struct lowpan_btle_dev *dev,
 		list_for_each_entry_rcu(peer, &dev->peers, list) {
 			if (!memcmp(neigh->ha, peer->lladdr, ETH_ALEN)) {
 				neigh_release(neigh);
-				rcu_read_unlock();
 				return peer;
 			}
 		}
 		neigh_release(neigh);
 	}
-
-	rcu_read_unlock();
 
 	return NULL;
 }
@@ -426,7 +419,7 @@ static int setup_header(struct sk_buff *skb, struct net_device *netdev,
 		 * or user set route) so get peer according to
 		 * the destination address.
 		 */
-		peer = peer_lookup_dst(dev, &ipv6_daddr, skb);
+		peer = __peer_lookup_dst(dev, &ipv6_daddr, skb);
 		if (!peer) {
 			BT_DBG("no such peer");
 			return -ENOENT;
@@ -550,8 +543,10 @@ static netdev_tx_t bt_xmit(struct sk_buff *skb, struct net_device *netdev)
 	 *   0 - this is a multicast packet
 	 *   1 - this is unicast packet
 	 */
+	rcu_read_lock();
 	err = setup_header(skb, netdev, &addr, &addr_type);
 	if (err < 0) {
+		rcu_read_unlock();
 		kfree_skb(skb);
 		return NET_XMIT_DROP;
 	}
@@ -565,7 +560,9 @@ static netdev_tx_t bt_xmit(struct sk_buff *skb, struct net_device *netdev)
 		} else {
 			err = -ENOENT;
 		}
+		rcu_read_unlock();
 	} else {
+		rcu_read_unlock();
 		/* We need to send the packet to every device behind this
 		 * interface.
 		 */
@@ -861,8 +858,6 @@ static void chan_close_cb(struct l2cap_chan *chan)
 			       last ? "last " : "1 ", peer);
 			BT_DBG("chan %p orig refcnt %u", chan,
 			       kref_read(&chan->kref));
-
-			l2cap_chan_put(chan);
 			break;
 		}
 	}
@@ -872,6 +867,8 @@ static void chan_close_cb(struct l2cap_chan *chan)
 		list_del_rcu(&entry->list);
 		spin_unlock(&devices_lock);
 
+		synchronize_rcu();
+
 		cancel_delayed_work_sync(&dev->notify_peers);
 
 		ifdown(dev->netdev);
@@ -879,7 +876,12 @@ static void chan_close_cb(struct l2cap_chan *chan)
 		schedule_work(&entry->delete_netdev);
 	} else {
 		spin_unlock(&devices_lock);
+		if (!err)
+			synchronize_rcu();
 	}
+
+	if (!err)
+		l2cap_chan_put(chan);
 }
 
 static void chan_state_change_cb(struct l2cap_chan *chan, int state, int err)
