@@ -1515,7 +1515,8 @@ static int rfcomm_recv_sabm(struct rfcomm_session *s, u8 dlci)
 	return 0;
 }
 
-static int rfcomm_apply_pn(struct rfcomm_dlc *d, int cr, struct rfcomm_pn *pn)
+static int rfcomm_apply_pn(struct rfcomm_dlc *d, int cr,
+			   const struct rfcomm_pn *pn)
 {
 	struct rfcomm_session *s = d->session;
 
@@ -1550,11 +1551,11 @@ static int rfcomm_apply_pn(struct rfcomm_dlc *d, int cr, struct rfcomm_pn *pn)
 
 static int rfcomm_recv_pn(struct rfcomm_session *s, int cr, struct sk_buff *skb)
 {
-	struct rfcomm_pn *pn;
+	const struct rfcomm_pn *pn;
 	struct rfcomm_dlc *d;
 	u8 dlci;
 
-	pn = skb_pull_data(skb, sizeof(*pn));
+	pn = skb_pull_obj(skb, struct rfcomm_pn);
 	if (!pn)
 		return -EILSEQ;
 
@@ -1607,7 +1608,7 @@ static int rfcomm_recv_pn(struct rfcomm_session *s, int cr, struct sk_buff *skb)
 
 static int rfcomm_recv_rpn(struct rfcomm_session *s, int cr, int len, struct sk_buff *skb)
 {
-	struct rfcomm_rpn *rpn;
+	const struct rfcomm_rpn *rpn;
 	u8 dlci;
 
 	u8 bit_rate  = 0;
@@ -1620,11 +1621,12 @@ static int rfcomm_recv_rpn(struct rfcomm_session *s, int cr, int len, struct sk_
 	u16 rpn_mask = RFCOMM_RPN_PM_ALL;
 
 	if (len == 1) {
-		rpn = skb_pull_data(skb, 1);
-		if (!rpn)
+		const u8 *addr = skb_pull_obj(skb, u8);
+
+		if (!addr)
 			return -EILSEQ;
 
-		dlci = __get_dlci(rpn->dlci);
+		dlci = __get_dlci(*addr);
 
 		if (!cr)
 			return 0;
@@ -1639,7 +1641,7 @@ static int rfcomm_recv_rpn(struct rfcomm_session *s, int cr, int len, struct sk_
 		goto rpn_out;
 	}
 
-	rpn = skb_pull_data(skb, sizeof(*rpn));
+	rpn = skb_pull_obj(skb, struct rfcomm_rpn);
 	if (!rpn)
 		return -EILSEQ;
 
@@ -1727,10 +1729,10 @@ rpn_out:
 
 static int rfcomm_recv_rls(struct rfcomm_session *s, int cr, struct sk_buff *skb)
 {
-	struct rfcomm_rls *rls;
+	const struct rfcomm_rls *rls;
 	u8 dlci;
 
-	rls = skb_pull_data(skb, sizeof(*rls));
+	rls = skb_pull_obj(skb, struct rfcomm_rls);
 	if (!rls)
 		return -EILSEQ;
 
@@ -1751,11 +1753,11 @@ static int rfcomm_recv_rls(struct rfcomm_session *s, int cr, struct sk_buff *skb
 
 static int rfcomm_recv_msc(struct rfcomm_session *s, int cr, struct sk_buff *skb)
 {
-	struct rfcomm_msc *msc;
+	const struct rfcomm_msc *msc;
 	struct rfcomm_dlc *d;
 	u8 dlci;
 
-	msc = skb_pull_data(skb, sizeof(*msc));
+	msc = skb_pull_obj(skb, struct rfcomm_msc);
 	if (!msc)
 		return -EILSEQ;
 
@@ -1790,10 +1792,10 @@ static int rfcomm_recv_msc(struct rfcomm_session *s, int cr, struct sk_buff *skb
 
 static int rfcomm_recv_mcc(struct rfcomm_session *s, struct sk_buff *skb)
 {
-	struct rfcomm_mcc *mcc;
+	const struct rfcomm_mcc *mcc;
 	u8 type, cr, len;
 
-	mcc = skb_pull_data(skb, sizeof(*mcc));
+	mcc = skb_pull_obj(skb, struct rfcomm_mcc);
 	if (!mcc)
 		return -EILSEQ;
 
@@ -1863,7 +1865,7 @@ static int rfcomm_recv_data(struct rfcomm_session *s, u8 dlci, int pf, struct sk
 	}
 
 	if (pf && d->cfc) {
-		u8 *credits = skb_pull_data(skb, 1);
+		const u8 *credits = skb_pull_obj(skb, u8);
 
 		if (!credits)
 			goto drop;
@@ -1889,20 +1891,21 @@ drop:
 static struct rfcomm_session *rfcomm_recv_frame(struct rfcomm_session *s,
 						struct sk_buff *skb)
 {
-	struct rfcomm_hdr *hdr = (void *) skb->data;
+	const struct rfcomm_hdr *hdr;
+	unsigned int hdr_len;
 	u8 type, dlci, fcs;
 
-	if (!s) {
-		/* no session, so free socket data */
-		kfree_skb(skb);
-		return s;
-	}
+	if (!s)
+		goto drop;
 
-	if (skb->len < sizeof(*hdr) + 1 ||
-	    (!__test_ea(hdr->len) && skb->len < sizeof(*hdr) + 2)) {
-		kfree_skb(skb);
-		return s;
-	}
+	hdr = skb_peek_obj(skb, struct rfcomm_hdr);
+	if (!hdr)
+		goto drop;
+
+	/* Allow for the optional second length octet and the trailing FCS. */
+	hdr_len = sizeof(*hdr) + !__test_ea(hdr->len);
+	if (skb->len <= hdr_len)
+		goto drop;
 
 	dlci = __get_dlci(hdr->addr);
 	type = __get_type(hdr->ctrl);
@@ -1913,14 +1916,10 @@ static struct rfcomm_session *rfcomm_recv_frame(struct rfcomm_session *s,
 
 	if (__check_fcs(skb->data, type, fcs)) {
 		BT_ERR("bad checksum in packet");
-		kfree_skb(skb);
-		return s;
+		goto drop;
 	}
 
-	if (__test_ea(hdr->len))
-		skb_pull(skb, 3);
-	else
-		skb_pull(skb, 4);
+	skb_pull(skb, hdr_len);
 
 	switch (type) {
 	case RFCOMM_SABM:
@@ -1954,6 +1953,8 @@ static struct rfcomm_session *rfcomm_recv_frame(struct rfcomm_session *s,
 		BT_ERR("Unknown packet type 0x%02x", type);
 		break;
 	}
+
+drop:
 	kfree_skb(skb);
 	return s;
 }
