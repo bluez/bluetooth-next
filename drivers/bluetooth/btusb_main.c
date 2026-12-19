@@ -2410,6 +2410,7 @@ static int submit_or_queue_tx_urb(struct hci_dev *hdev, struct urb *urb)
 	struct btusb_data *data = hci_get_drvdata(hdev);
 	unsigned long flags;
 	bool suspending;
+	int err;
 
 	spin_lock_irqsave(&data->txlock, flags);
 	suspending = test_bit(BTUSB_SUSPENDING, &data->flags);
@@ -2417,8 +2418,15 @@ static int submit_or_queue_tx_urb(struct hci_dev *hdev, struct urb *urb)
 		data->tx_in_flight++;
 	spin_unlock_irqrestore(&data->txlock, flags);
 
-	if (!suspending)
-		return submit_tx_urb(hdev, urb);
+	if (!suspending) {
+		err = submit_tx_urb(hdev, urb);
+		if (err < 0) {
+			spin_lock_irqsave(&data->txlock, flags);
+			data->tx_in_flight--;
+			spin_unlock_irqrestore(&data->txlock, flags);
+		}
+		return err;
+	}
 
 	usb_anchor_urb(urb, &data->deferred);
 	schedule_work(&data->waker);
