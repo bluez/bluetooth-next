@@ -4614,9 +4614,36 @@ int btintel_configure_setup(struct hci_dev *hdev, const char *driver_name)
 }
 EXPORT_SYMBOL_GPL(btintel_configure_setup);
 
+static int btintel_dump_exception(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	struct sk_buff *clone;
+	int err;
+
+	/* Do not start a dump unless the exception payload is available. */
+	clone = skb_clone(skb, GFP_ATOMIC);
+	if (!clone)
+		return -ENOMEM;
+
+	err = hci_devcd_init(hdev, skb->len);
+	if (err) {
+		kfree_skb(clone);
+		return err;
+	}
+
+	/* hci_devcd_append() consumes the clone even on failure. */
+	err = hci_devcd_append(hdev, clone);
+	if (!err)
+		err = hci_devcd_complete(hdev);
+	if (err)
+		hci_devcd_abort(hdev);
+
+	return err;
+}
+
 static int btintel_diagnostics(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct intel_tlv *tlv = (void *)&skb->data[5];
+	int err;
 
 	if (skb->len < 5 + sizeof(*tlv) + sizeof(tlv->val[0]))
 		goto recv_frame;
@@ -4630,14 +4657,10 @@ static int btintel_diagnostics(struct hci_dev *hdev, struct sk_buff *skb)
 	case INTEL_TLV_FATAL_EXCEPTION:
 	case INTEL_TLV_DEBUG_EXCEPTION:
 	case INTEL_TLV_TEST_EXCEPTION:
-		/* Generate devcoredump from exception */
-		if (!hci_devcd_init(hdev, skb->len)) {
-			hci_devcd_append(hdev, skb_clone(skb, GFP_ATOMIC));
-			hci_devcd_complete(hdev);
-		} else {
-			bt_dev_err(hdev, "Failed to generate devcoredump");
-		}
-	break;
+		err = btintel_dump_exception(hdev, skb);
+		if (err)
+			bt_dev_err_ratelimited(hdev, "Intel exception dump failed (%d)", err);
+		break;
 	default:
 		bt_dev_err(hdev, "Invalid exception type %02X", tlv->val[0]);
 	}
