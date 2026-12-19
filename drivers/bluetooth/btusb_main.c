@@ -3173,6 +3173,99 @@ static inline bool is_direct_child_of_root_hub(struct usb_device *udev)
 	return udev->parent == udev->bus->root_hub;
 }
 
+struct btusb_mtk_sync_ctx {
+	struct completion done;
+	int status;
+	int actual_len;
+};
+
+static void btusb_mtk_sync_complete(struct urb *urb)
+{
+	struct btusb_mtk_sync_ctx *ctx = urb->context;
+
+	ctx->status = urb->status;
+	ctx->actual_len = urb->actual_length;
+	complete(&ctx->done);
+}
+
+/* Submit @urb and wait for it, on the same terms as the driver's own transmit
+ * path: BTUSB_SUSPENDING is checked under txlock and the URB sits on
+ * tx_anchor, so btusb_suspend() can stop it. The URB is not deferred, a
+ * transfer attempted while suspending fails with -ESHUTDOWN instead. It is
+ * killed once more after it has completed, as the core is not done with the
+ * anchor before then, and the caller may free the URB afterwards.
+ */
+static int btusb_mtk_submit_sync_urb(struct hci_dev *hdev, struct urb *urb,
+				     int timeout, int *actual_len)
+{
+	struct btusb_data *data = hci_get_drvdata(hdev);
+	struct btusb_mtk_sync_ctx ctx;
+	unsigned long flags;
+	int err;
+
+	init_completion(&ctx.done);
+	urb->context = &ctx;
+	urb->complete = btusb_mtk_sync_complete;
+
+	spin_lock_irqsave(&data->txlock, flags);
+	if (test_bit(BTUSB_SUSPENDING, &data->flags)) {
+		spin_unlock_irqrestore(&data->txlock, flags);
+		return -ESHUTDOWN;
+	}
+
+	usb_anchor_urb(urb, &data->tx_anchor);
+	err = usb_submit_urb(urb, GFP_ATOMIC);
+	if (err)
+		usb_unanchor_urb(urb);
+	spin_unlock_irqrestore(&data->txlock, flags);
+
+	if (err)
+		return err;
+
+	if (!wait_for_completion_timeout(&ctx.done, msecs_to_jiffies(timeout))) {
+		usb_kill_urb(urb);
+		return -ETIMEDOUT;
+	}
+
+	usb_kill_urb(urb);
+
+	if (actual_len)
+		*actual_len = ctx.actual_len;
+
+	return ctx.status;
+}
+
+/* Write an unframed byte stream to the bulk OUT endpoint. Firmware payload is
+ * consumed directly by the controller's DMA engine, so this must not pick up
+ * the H:4 frame type that alloc_bulk_urb() prepends in Bulk Serialization
+ * Mode. @buf is required to be DMA capable.
+ */
+static int btusb_mtk_bulk_out(struct hci_dev *hdev, void *buf, int len)
+{
+	struct btusb_data *data = hci_get_drvdata(hdev);
+	int err, actual = 0;
+	struct urb *urb;
+	unsigned int pipe;
+
+	if (!data->bulk_tx_ep)
+		return -ENODEV;
+
+	urb = usb_alloc_urb(0, GFP_KERNEL);
+	if (!urb)
+		return -ENOMEM;
+
+	pipe = usb_sndbulkpipe(data->udev, data->bulk_tx_ep->bEndpointAddress);
+	usb_fill_bulk_urb(urb, data->udev, pipe, buf, len, NULL, NULL);
+
+	err = btusb_mtk_submit_sync_urb(hdev, urb, MTK_FW_BULK_TIMEOUT,
+					&actual);
+	usb_free_urb(urb);
+	if (err < 0)
+		return err;
+
+	return actual == len ? 0 : -EIO;
+}
+
 static int btusb_mtk_setup(struct hci_dev *hdev)
 {
 	struct btusb_data *data = hci_get_drvdata(hdev);
@@ -3187,6 +3280,8 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
 	btmtk_data->udev = data->udev;
 	btmtk_data->ctrl_anchor = &data->ctrl_anchor;
 	btmtk_data->reset_sync = btusb_mtk_reset;
+	btmtk_data->bulk_out = btusb_mtk_bulk_out;
+	btmtk_data->submit_sync_urb = btusb_mtk_submit_sync_urb;
 
 	/* Claim ISO data interface and endpoint */
 	if (!test_bit(BTMTK_ISOPKT_OVER_INTR, &btmtk_data->flags)) {
