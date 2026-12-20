@@ -130,6 +130,7 @@ static const u16 mgmt_commands[] = {
 	MGMT_OP_MESH_SEND,
 	MGMT_OP_MESH_SEND_CANCEL,
 	MGMT_OP_HCI_CMD_SYNC,
+	MGMT_OP_UPDATE_LE_CONN_INTERVAL,
 };
 
 static const u16 mgmt_events[] = {
@@ -8353,6 +8354,121 @@ static void conn_update_sync_destroy(struct hci_dev *hdev, void *data, int err)
 	hci_conn_put(data);
 }
 
+struct le_interval_update {
+	struct hci_conn *conn;
+	u16 interval;
+};
+
+static int update_le_interval_sync(struct hci_dev *hdev, void *data)
+{
+	struct le_interval_update *update = data;
+	struct hci_conn *conn = update->conn;
+	struct hci_conn_params params = {};
+	u16 interval = update->interval;
+	int err = 0;
+
+	hci_dev_lock(hdev);
+
+	if (!hci_conn_valid(hdev, conn) || conn->state != BT_CONNECTED) {
+		err = -ENOTCONN;
+		goto unlock;
+	}
+
+	if (conn->le_conn_interval == interval)
+		goto unlock;
+
+	params.conn_min_interval = interval;
+	params.conn_max_interval = interval;
+	params.conn_latency = conn->le_conn_latency;
+	params.supervision_timeout = conn->le_supv_timeout;
+
+	err = hci_check_conn_params(interval, interval, params.conn_latency,
+				    params.supervision_timeout);
+	if (err)
+		goto unlock;
+
+	/* Timeout in 10 ms units must exceed twice the effective interval. */
+	if (params.supervision_timeout * 4 <= (u64)interval *
+	    (params.conn_latency + 1) * max_t(u16, conn->le_subrate, 1)) {
+		err = -EINVAL;
+		goto unlock;
+	}
+
+	hci_dev_unlock(hdev);
+
+	return hci_le_conn_update_sync(hdev, conn, &params);
+
+unlock:
+	hci_dev_unlock(hdev);
+	return err;
+}
+
+static void update_le_interval_destroy(struct hci_dev *hdev, void *data,
+				       int err)
+{
+	struct le_interval_update *update = data;
+
+	hci_conn_put(update->conn);
+	kfree(update);
+}
+
+static int update_le_conn_interval(struct sock *sk, struct hci_dev *hdev,
+				   void *data, u16 len)
+{
+	struct mgmt_cp_update_le_conn_interval *cp = data;
+	u16 interval = le16_to_cpu(cp->interval);
+	struct le_interval_update *update;
+	u8 status = MGMT_STATUS_INVALID_PARAMS;
+	struct hci_conn *conn;
+
+	if (!lmp_le_capable(hdev)) {
+		status = MGMT_STATUS_NOT_SUPPORTED;
+		goto complete;
+	}
+
+	if ((cp->addr.type != BDADDR_LE_PUBLIC &&
+	     cp->addr.type != BDADDR_LE_RANDOM) ||
+	    !bacmp(&cp->addr.bdaddr, BDADDR_ANY) ||
+	    interval < 6 || interval > 3200)
+		goto complete;
+
+	hci_dev_lock(hdev);
+	conn = hci_conn_hash_lookup_le(hdev, &cp->addr.bdaddr,
+				       le_addr_type(cp->addr.type));
+	if (!conn || conn->state != BT_CONNECTED) {
+		status = MGMT_STATUS_NOT_CONNECTED;
+		goto unlock;
+	}
+
+	if (conn->role != HCI_ROLE_MASTER) {
+		status = MGMT_STATUS_NOT_SUPPORTED;
+		goto unlock;
+	}
+
+	update = kmalloc_obj(*update);
+	if (!update) {
+		status = MGMT_STATUS_NO_RESOURCES;
+		goto unlock;
+	}
+
+	update->conn = hci_conn_get(conn);
+	update->interval = interval;
+
+	if (hci_cmd_sync_queue(hdev, update_le_interval_sync, update,
+			       update_le_interval_destroy) < 0) {
+		update_le_interval_destroy(hdev, update, 0);
+		status = MGMT_STATUS_FAILED;
+	} else {
+		status = MGMT_STATUS_SUCCESS;
+	}
+
+unlock:
+	hci_dev_unlock(hdev);
+complete:
+	return mgmt_cmd_complete(sk, hdev->id, MGMT_OP_UPDATE_LE_CONN_INTERVAL,
+				 status, &cp->addr, sizeof(cp->addr));
+}
+
 static int load_conn_param(struct sock *sk, struct hci_dev *hdev, void *data,
 			   u16 len)
 {
@@ -10061,6 +10177,8 @@ static const struct hci_mgmt_handler mgmt_handlers[] = {
 	{ mgmt_hci_cmd_sync,       MGMT_HCI_CMD_SYNC_SIZE, HCI_MGMT_VAR_LEN },
 	{ load_conn_subrate,       MGMT_LOAD_CONN_SUBRATE_SIZE,
 						HCI_MGMT_VAR_LEN },
+	[MGMT_OP_UPDATE_LE_CONN_INTERVAL] = { update_le_conn_interval,
+					   MGMT_UPDATE_LE_CONN_INTERVAL_SIZE },
 };
 
 void mgmt_index_added(struct hci_dev *hdev)
