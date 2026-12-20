@@ -2994,6 +2994,22 @@ static int btusb_setup_realtek(struct hci_dev *hdev)
 	return ret;
 }
 
+static int btusb_ub500_post_init(struct hci_dev *hdev)
+{
+	/* Match the HCI revision and LMP subversion after firmware download. */
+	if (!((hdev->hci_rev == 0xdfc6 && hdev->lmp_subver == 0xd922) ||
+	      (hdev->hci_rev == 0x09a9 && hdev->lmp_subver == 0x8a6b)))
+		return 0;
+
+	if (hdev->le_mtu != 27 || hdev->le_pkts != 8 || hdev->le_cnt != 8 ||
+	    hdev->le_max_tx_len != 251)
+		return 0;
+
+	hdev->le_mtu = 251;
+	bt_dev_info(hdev, "LE ACL MTU 27 -> 251; LE packets 8 unchanged");
+	return 0;
+}
+
 static int btusb_recv_event_realtek(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	if (skb->len >= HCI_EVENT_HDR_SIZE + 1 &&
@@ -4747,6 +4763,9 @@ static int btusb_probe(struct usb_interface *intf,
 	    (id->driver_info & BTUSB_REALTEK)) {
 		btrtl_set_driver_name(hdev, btusb_driver.name);
 		hdev->setup = btusb_setup_realtek;
+		if (data->udev->descriptor.idVendor == cpu_to_le16(0x2357) &&
+		    data->udev->descriptor.idProduct == cpu_to_le16(0x0604))
+			hdev->post_init = btusb_ub500_post_init;
 		hdev->shutdown = btrtl_shutdown_realtek;
 		hdev->reset = btusb_rtl_reset;
 		hdev->hw_error = btusb_rtl_hw_error;
