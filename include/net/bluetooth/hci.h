@@ -400,6 +400,13 @@ enum {
 	 */
 	HCI_QUIRK_BROKEN_LL_PRIVACY,
 
+	/*
+	 * When this quirk is set, the host requests a PHY update after LE
+	 * feature exchange on central links where 1M and 2M are preferred.
+	 * Set this during controller setup.
+	 */
+	HCI_QUIRK_NEEDS_LE_SET_PHY,
+
 	__HCI_NUM_QUIRKS,
 };
 

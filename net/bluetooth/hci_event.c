@@ -7520,6 +7520,8 @@ static void hci_le_remote_feat_complete_evt(struct hci_dev *hdev, void *data,
 			    (conn->le_features[0] & HCI_LE_DATA_LEN_EXT) &&
 			    hdev->le_def_tx_len > 27)
 				hci_le_set_data_len(conn);
+
+			hci_le_reapply_phy(conn);
 		}
 
 		if (conn->state == BT_CONFIG) {
@@ -8246,6 +8248,7 @@ static void hci_le_read_all_remote_features_evt(struct hci_dev *hdev,
 			conn->le_rx_def_phys &= ~HCI_LE_SET_PHY_HDT;
 		}
 
+		hci_le_reapply_phy(conn);
 		hci_le_eks_oppt_encrypt(conn);
 	}
 

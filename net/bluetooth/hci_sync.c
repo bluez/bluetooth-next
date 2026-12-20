@@ -8839,6 +8839,66 @@ int hci_le_set_phy(struct hci_conn *conn, u8 tx_phys, u8 rx_phys, u16 phy_opts)
 	return (err == -EEXIST) ? 0 : err;
 }
 
+static void le_reapply_phy_complete(struct hci_dev *hdev, void *data, int err)
+{
+	hci_conn_put(data);
+}
+
+static int le_reapply_phy_sync(struct hci_dev *hdev, void *data)
+{
+	const u8 phys = HCI_LE_SET_PHY_1M | HCI_LE_SET_PHY_2M;
+	struct hci_cp_le_set_phy cp = {};
+	struct hci_conn *conn = data;
+	u8 rx_phys;
+
+	hci_dev_lock(hdev);
+
+	if (!hci_conn_valid(hdev, conn) || HCI_CONN_HANDLE_UNSET(conn->handle) ||
+	    (conn->state != BT_CONNECTED && conn->state != BT_CONFIG)) {
+		hci_dev_unlock(hdev);
+		return -ECANCELED;
+	}
+
+	rx_phys = hdev->le_rx_def_phys;
+	if (!(conn->le_features[1] & HCI_LE_PHY_CODED))
+		rx_phys &= ~HCI_LE_SET_PHY_CODED;
+
+	/* Keep 1M available and leave other PHY policies alone. */
+	if (conn->le_tx_phy || conn->le_rx_phy ||
+	    conn->le_tx_def_phys != phys || conn->le_rx_def_phys != phys ||
+	    rx_phys != phys) {
+		hci_dev_unlock(hdev);
+		return 0;
+	}
+
+	cp.handle = cpu_to_le16(conn->handle);
+	cp.tx_phys = phys;
+	cp.rx_phys = phys;
+
+	hci_dev_unlock(hdev);
+
+	/* Wait for Command Status, without holding up the next ACL for the
+	 * over-the-air PHY update.
+	 */
+	return __hci_cmd_sync_status(hdev, HCI_OP_LE_SET_PHY, sizeof(cp), &cp,
+				     HCI_CMD_TIMEOUT);
+}
+
+void hci_le_reapply_phy(struct hci_conn *conn)
+{
+	struct hci_dev *hdev = conn->hdev;
+
+	if (!hci_test_quirk(hdev, HCI_QUIRK_NEEDS_LE_SET_PHY) ||
+	    conn->state != BT_CONFIG || conn->role != HCI_ROLE_MASTER ||
+	    !(hdev->commands[35] & BIT(6)) || !le_2m_capable(hdev) ||
+	    !le_2m_capable(conn) || hdt_capable(hdev))
+		return;
+
+	if (hci_cmd_sync_queue_once(hdev, le_reapply_phy_sync, hci_conn_get(conn),
+				    le_reapply_phy_complete))
+		hci_conn_put(conn);
+}
+
 /* LE Set CIG Params v2 */
 static int hci_le_set_cig_params_v2_sync(struct hci_dev *hdev, u8 cig_id)
 {

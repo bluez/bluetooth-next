@@ -1858,9 +1858,11 @@ int btmtk_usb_setup(struct hci_dev *hdev)
 
 	btmtk_data->dev_id = dev_id;
 
-	/* MT7922 needs per-link requests despite suggested defaults. */
-	if (dev_id == 0x7922)
+	if (dev_id == 0x7922) {
+		/* MT7922 needs a per-link request despite suggested defaults. */
 		hci_set_quirk(hdev, HCI_QUIRK_NEEDS_LE_SET_DATA_LEN);
+		hci_set_quirk(hdev, HCI_QUIRK_NEEDS_LE_SET_PHY);
+	}
 
 	err = btmtk_register_coredump(hdev, btmtk_data->drv_name, fw_version);
 	if (err < 0)
