@@ -6282,12 +6282,27 @@ static void start_discovery_complete(struct hci_dev *hdev, void *data, int err)
 	if (err == -ECANCELED || !mgmt_pending_valid(hdev, cmd))
 		return;
 
+	hci_dev_lock(hdev);
+
+	/* Update the state before replying so a client acting on the
+	 * completion sees it, without overwriting a concurrent Stop Discovery
+	 * or scan completion that already moved past STARTING. On failure,
+	 * also reset DISCOVERY_FINDING in case simultaneous interleaved
+	 * discovery enabled LE scanning before inquiry failed.
+	 */
+	if (err) {
+		if (hdev->discovery.state == DISCOVERY_STARTING ||
+		    hdev->discovery.state == DISCOVERY_FINDING)
+			hci_discovery_set_state(hdev, DISCOVERY_STOPPED);
+	} else if (hdev->discovery.state == DISCOVERY_STARTING) {
+		hci_discovery_set_state(hdev, DISCOVERY_FINDING);
+	}
+
+	hci_dev_unlock(hdev);
+
 	mgmt_cmd_complete(cmd->sk, cmd->hdev->id, cmd->opcode, mgmt_status(err),
 			  cmd->param, 1);
 	mgmt_pending_free(cmd);
-
-	hci_discovery_set_state(hdev, err ? DISCOVERY_STOPPED:
-				DISCOVERY_FINDING);
 }
 
 static int start_discovery_sync(struct hci_dev *hdev, void *data)
