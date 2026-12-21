@@ -439,15 +439,21 @@ static int hci_le_set_scan_enable_sync(struct hci_dev *hdev, u8 val,
 
 static int reenable_adv_sync(struct hci_dev *hdev, void *data)
 {
+	u8 instance;
+	bool empty;
+
 	bt_dev_dbg(hdev, "");
 
-	if (!hci_dev_test_flag(hdev, HCI_ADVERTISING) &&
-	    list_empty(&hdev->adv_instances))
+	hci_dev_lock(hdev);
+	empty = list_empty(&hdev->adv_instances);
+	instance = hdev->cur_adv_instance;
+	hci_dev_unlock(hdev);
+
+	if (!hci_dev_test_flag(hdev, HCI_ADVERTISING) && empty)
 		return 0;
 
-	if (hdev->cur_adv_instance) {
-		return hci_schedule_adv_instance_sync(hdev,
-						      hdev->cur_adv_instance,
+	if (instance) {
+		return hci_schedule_adv_instance_sync(hdev, instance,
 						      true);
 	} else {
 		if (ext_adv_capable(hdev)) {
@@ -566,10 +572,15 @@ int hci_clear_adv_instance_sync(struct hci_dev *hdev, struct sock *sk,
 static int adv_timeout_expire_sync(struct hci_dev *hdev, void *data)
 {
 	u8 instance = *(u8 *)data;
+	bool empty;
 
 	hci_clear_adv_instance_sync(hdev, NULL, instance, false);
 
-	if (list_empty(&hdev->adv_instances))
+	hci_dev_lock(hdev);
+	empty = list_empty(&hdev->adv_instances);
+	hci_dev_unlock(hdev);
+
+	if (empty)
 		return hci_disable_advertising_sync(hdev);
 
 	return 0;
@@ -3887,6 +3898,7 @@ static int hci_powered_update_adv_sync(struct hci_dev *hdev)
 {
 	u8 ids[U8_MAX];
 	size_t i, n;
+	bool empty;
 	int err;
 
 	if (!hci_dev_test_flag(hdev, HCI_LE_ENABLED))
@@ -3906,8 +3918,11 @@ static int hci_powered_update_adv_sync(struct hci_dev *hdev)
 	 * advertising data. This also applies to the case
 	 * where BR/EDR was toggled during the AUTO_OFF phase.
 	 */
-	if (hci_dev_test_flag(hdev, HCI_ADVERTISING) &&
-	    list_empty(&hdev->adv_instances)) {
+	hci_dev_lock(hdev);
+	empty = list_empty(&hdev->adv_instances);
+	hci_dev_unlock(hdev);
+
+	if (hci_dev_test_flag(hdev, HCI_ADVERTISING) && empty) {
 		if (ext_adv_capable(hdev)) {
 			err = hci_setup_ext_adv_instance_sync(hdev, 0x00);
 			if (!err)
@@ -6919,6 +6934,8 @@ int hci_update_discoverable(struct hci_dev *hdev)
 
 int hci_update_connectable_sync(struct hci_dev *hdev)
 {
+	u8 instance;
+	bool empty;
 	int err;
 
 	err = hci_update_scan_sync(hdev);
@@ -6929,15 +6946,23 @@ int hci_update_connectable_sync(struct hci_dev *hdev)
 	 * by-product of disabling connectable, we need to update the
 	 * advertising flags.
 	 */
-	if (!hci_dev_test_flag(hdev, HCI_BREDR_ENABLED))
-		err = hci_update_adv_data_sync(hdev, hdev->cur_adv_instance);
+	if (!hci_dev_test_flag(hdev, HCI_BREDR_ENABLED)) {
+		hci_dev_lock(hdev);
+		instance = hdev->cur_adv_instance;
+		hci_dev_unlock(hdev);
+
+		err = hci_update_adv_data_sync(hdev, instance);
+	}
+
+	hci_dev_lock(hdev);
+	empty = list_empty(&hdev->adv_instances);
+	instance = hdev->cur_adv_instance;
+	hci_dev_unlock(hdev);
 
 	/* Update the advertising parameters if necessary */
-	if (hci_dev_test_flag(hdev, HCI_ADVERTISING) ||
-	    !list_empty(&hdev->adv_instances)) {
+	if (hci_dev_test_flag(hdev, HCI_ADVERTISING) || !empty) {
 		if (ext_adv_capable(hdev))
-			err = hci_start_ext_adv_sync(hdev,
-						     hdev->cur_adv_instance);
+			err = hci_start_ext_adv_sync(hdev, instance);
 		else
 			err = hci_enable_advertising_sync(hdev);
 
