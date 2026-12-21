@@ -74,6 +74,17 @@ struct btintel_bpmo {
 	u8	chain_b[BTINTEL_BPMO_NUM_MODULATIONS];
 } __packed;
 
+enum btintel_fseq_download {
+	BTINTEL_FSEQ_DOWNLOAD_NOT_REQUIRED = 0x00,
+	BTINTEL_FSEQ_DOWNLOAD_REQUIRED = 0x01,
+};
+
+enum btintel_fseq_platform {
+	BTINTEL_FSEQ_PLATFORM_NVL = 0x00,
+};
+
+#define BTINTEL_FSEQ_ENTRY_TYPE			0xf5e9f5e9
+
 enum {
 	DSM_SET_WDISABLE2_DELAY = 1,
 	DSM_SET_RESET_METHOD = 3,
@@ -104,6 +115,17 @@ struct cmd_write_boot_params {
 	u8  fw_build_num;
 	u8  fw_build_ww;
 	u8  fw_build_yy;
+} __packed;
+
+struct btintel_fseq_header {
+	__le32 type;
+	__le32 length;
+	__le32 identity;
+	__le32 cnvr;
+	__le32 version;
+	__le32 digest;
+	__le32 reserved_major;
+	__le32 reserved_minor;
 } __packed;
 
 static struct {
@@ -686,6 +708,9 @@ int btintel_parse_version_tlv(struct hci_dev *hdev,
 			      struct intel_version_tlv *version,
 			      struct sk_buff *skb)
 {
+	version->fseq_download_required = BTINTEL_FSEQ_DOWNLOAD_NOT_REQUIRED;
+	version->fseq_platform_id = BTINTEL_FSEQ_PLATFORM_NVL;
+
 	/* Consume Command Complete Status field */
 	if (!skb_pull(skb, 1))
 		return -EINVAL;
@@ -795,6 +820,31 @@ int btintel_parse_version_tlv(struct hci_dev *hdev,
 		case INTEL_TLV_PLATFORM_ID:
 			memcpy(version->platform_id, tlv->val,
 			       sizeof(version->platform_id));
+			break;
+		case INTEL_TLV_FSEQ_DOWNLOAD_REQUIRED:
+			/* FSEQ is PCIe only; ignore the TLV on other buses */
+			if (hdev->bus != HCI_PCI)
+				break;
+
+			if (tlv->len < sizeof(u8))
+				return -EINVAL;
+
+			if (tlv->val[0] > BTINTEL_FSEQ_DOWNLOAD_REQUIRED)
+				return -EINVAL;
+
+			version->fseq_download_required = tlv->val[0];
+			break;
+		case INTEL_TLV_FSEQ_PLATFORM_ID:
+			if (hdev->bus != HCI_PCI)
+				break;
+
+			if (tlv->len < sizeof(u8))
+				return -EINVAL;
+
+			/* Intentionally unchecked so that IDs of future platforms are accepted;
+			 * FSEQ image selection fails if the pack has no matching record.
+			 */
+			version->fseq_platform_id = tlv->val[0];
 			break;
 		default:
 			/* Ignore rest of information */
@@ -1334,6 +1384,11 @@ static bool btintel_firmware_version(struct hci_dev *hdev,
 
 	while (fw_ptr - fw->data < fw->size) {
 		struct hci_command_hdr *cmd = (void *)(fw_ptr);
+		size_t remain = fw->size - (fw_ptr - fw->data);
+
+		/* Never read past the end of a truncated image */
+		if (remain < sizeof(*cmd) || cmd->plen > remain - sizeof(*cmd))
+			return false;
 
 		/* Each SKU has a different reset parameter to use in the
 		 * HCI_Intel_Reset command and it is embedded in the firmware
@@ -1342,6 +1397,9 @@ static bool btintel_firmware_version(struct hci_dev *hdev,
 		 */
 		if (le16_to_cpu(cmd->opcode) == CMD_WRITE_BOOT_PARAMS) {
 			struct cmd_write_boot_params *params;
+
+			if (cmd->plen < sizeof(*params))
+				return false;
 
 			params = (void *)(fw_ptr + sizeof(*cmd));
 
@@ -1416,15 +1474,61 @@ int btintel_download_firmware(struct hci_dev *hdev,
 EXPORT_SYMBOL_GPL(btintel_download_firmware);
 
 static int btintel_download_fw_tlv(struct hci_dev *hdev,
-				   struct intel_version_tlv *ver,
+				   const struct intel_version_tlv *ver,
 				   const struct firmware *fw, u32 *boot_param,
-				   u8 hw_variant, u8 sbe_type)
+				   u8 hw_variant, u8 sbe_type,
+				   bool check_version)
 {
-	int err;
 	u32 css_header_ver;
+	size_t hdr_len;
+	int err;
 
-	/* Skip download if firmware has the same version */
-	if (btintel_firmware_version(hdev, ver->min_fw_build_nn,
+	/* iBT hardware variants 0x0b, 0x0c, 0x11, 0x12, 0x13, 0x14 support
+	 * only RSA secure boot engine. Hence, the corresponding sfi file will
+	 * have RSA header of 644 bytes followed by Command Buffer.
+	 *
+	 * iBT hardware variants 0x17, 0x18 onwards support both RSA and ECDSA
+	 * secure boot engine. As a result, the corresponding sfi file will
+	 * have RSA header of 644, ECDSA header of 320 bytes followed by
+	 * Command Buffer.
+	 *
+	 * CSS Header byte positions 0x08 to 0x0B represent the CSS Header
+	 * version: RSA(0x00010000) , ECDSA (0x00020000) , HYBRID (0x00069700)
+	 *
+	 * Validate the image before anything parses its contents.
+	 */
+	if (fw->size < CSS_HEADER_OFFSET + sizeof(u32)) {
+		bt_dev_err(hdev, "Firmware too small (%zu bytes)", fw->size);
+		return -EBADF;
+	}
+
+	css_header_ver = get_unaligned_le32(fw->data + CSS_HEADER_OFFSET);
+	if (css_header_ver != BTINTEL_RSA_HEADER_VER &&
+	    css_header_ver != BTINTEL_HYBRID_HEADER_VER) {
+		bt_dev_err(hdev, "Invalid CSS Header version: 0x%8.8x", css_header_ver);
+		return -EINVAL;
+	}
+
+	/* Header bytes consumed by each download path */
+	if (css_header_ver == BTINTEL_HYBRID_HEADER_VER)
+		hdr_len = BTINTEL_CMD_BUFFER_OFFSET;
+	else if (hw_variant <= 0x14)
+		hdr_len = RSA_HEADER_LEN;
+	else
+		hdr_len = RSA_HEADER_LEN + ECDSA_HEADER_LEN;
+
+	if (fw->size <= hdr_len) {
+		bt_dev_err(hdev, "Firmware too small (%zu bytes, need > %zu)",
+			   fw->size, hdr_len);
+		return -EBADF;
+	}
+
+	/* Skip download if firmware has the same version. The version being
+	 * compared is that of the operational firmware, so it doesn't apply
+	 * to FSEQ images, which must always be downloaded.
+	 */
+	if (check_version &&
+	    btintel_firmware_version(hdev, ver->min_fw_build_nn,
 				     ver->min_fw_build_cw,
 				     ver->min_fw_build_yy,
 				     fw, boot_param)) {
@@ -1445,25 +1549,6 @@ static int btintel_download_fw_tlv(struct hci_dev *hdev,
 	 */
 	if (ver->img_type == BTINTEL_IMG_OP)
 		return -EINVAL;
-
-	/* iBT hardware variants 0x0b, 0x0c, 0x11, 0x12, 0x13, 0x14 support
-	 * only RSA secure boot engine. Hence, the corresponding sfi file will
-	 * have RSA header of 644 bytes followed by Command Buffer.
-	 *
-	 * iBT hardware variants 0x17, 0x18 onwards support both RSA and ECDSA
-	 * secure boot engine. As a result, the corresponding sfi file will
-	 * have RSA header of 644, ECDSA header of 320 bytes followed by
-	 * Command Buffer.
-	 *
-	 * CSS Header byte positions 0x08 to 0x0B represent the CSS Header
-	 * version: RSA(0x00010000) , ECDSA (0x00020000) , HYBRID (0x00069700)
-	 */
-	css_header_ver = get_unaligned_le32(fw->data + CSS_HEADER_OFFSET);
-	if (css_header_ver != BTINTEL_RSA_HEADER_VER &&
-	    css_header_ver != BTINTEL_HYBRID_HEADER_VER) {
-		bt_dev_err(hdev, "Invalid CSS Header version: 0x%8.8x", css_header_ver);
-		return -EINVAL;
-	}
 
 	if (hw_variant <= 0x14) {
 		if (sbe_type != 0x00) {
@@ -2632,7 +2717,7 @@ static int btintel_prepare_fw_download_tlv(struct hci_dev *hdev,
 	/* Start firmware downloading and get boot parameter */
 	err = btintel_download_fw_tlv(hdev, ver, fw, boot_param,
 					       INTEL_HW_VARIANT(ver->cnvi_bt),
-					       ver->sbe_type);
+					       ver->sbe_type, true);
 	if (err < 0) {
 		if (err == -EALREADY) {
 			/* Firmware has already been loaded */
@@ -3960,6 +4045,202 @@ static int btintel_try_load_unlocker(struct hci_dev *hdev,
 	return 0;
 }
 
+static int btintel_select_fseq(struct hci_dev *hdev,
+			       const struct firmware *bundle,
+			       const struct intel_version_tlv *ver,
+			       struct firmware *selected)
+{
+	const size_t prefix_len = offsetof(struct btintel_fseq_header, identity);
+	const size_t metadata_len = sizeof(struct btintel_fseq_header) - prefix_len;
+	const u8 *selected_data = NULL;
+	size_t selected_len = 0;
+	size_t offset = 0;
+	u16 cnvi;
+
+	cnvi = INTEL_CNVX_TOP_PACK_SWAB(INTEL_CNVX_TOP_TYPE(ver->cnvi_top),
+					INTEL_CNVX_TOP_STEP(ver->cnvi_top));
+
+	while (offset < bundle->size) {
+		u32 fseq_version, fseq_digest, reserved_major, reserved_minor;
+		size_t remaining = bundle->size - offset;
+		const struct btintel_fseq_header *record;
+		u32 type, length, identity, record_cnvr;
+		u16 record_cnvi, platform_id;
+		size_t sfi_len;
+		const u8 *sfi;
+
+		if (remaining < sizeof(*record)) {
+			bt_dev_err(hdev, "Truncated FSEQ record header at offset %zu",
+				   offset);
+			return -EINVAL;
+		}
+
+		record = (const void *)(bundle->data + offset);
+		type = get_unaligned_le32(&record->type);
+		length = get_unaligned_le32(&record->length);
+		if (type != BTINTEL_FSEQ_ENTRY_TYPE) {
+			bt_dev_err(hdev,
+				   "Invalid FSEQ record marker 0x%08x at offset %zu",
+				   type, offset);
+			return -EINVAL;
+		}
+
+		if (length < metadata_len || length > remaining - prefix_len) {
+			bt_dev_err(hdev,
+				   "Invalid FSEQ record length %u at offset %zu",
+				   length, offset);
+			return -EINVAL;
+		}
+
+		identity = get_unaligned_le32(&record->identity);
+		record_cnvr = get_unaligned_le32(&record->cnvr);
+		fseq_version = get_unaligned_le32(&record->version);
+		fseq_digest = get_unaligned_le32(&record->digest);
+		reserved_major = get_unaligned_le32(&record->reserved_major);
+		reserved_minor = get_unaligned_le32(&record->reserved_minor);
+		record_cnvi = __swab16(identity & 0xffff);
+		platform_id = identity >> 16;
+		sfi_len = length - metadata_len;
+		sfi = (const u8 *)record + sizeof(*record);
+		if (!sfi_len) {
+			bt_dev_err(hdev,
+				   "Empty FSEQ SFI at record offset %zu",
+				   offset);
+			return -EINVAL;
+		}
+
+		bt_dev_dbg(hdev, "FSEQ @%zu type=%08x len=%u id=%08x digest=%08x",
+			   offset, type, length, identity, fseq_digest);
+		bt_dev_info(hdev,
+			    "FSEQ CNVi=%04x platform=%04x CNVr=%08x version=%08x reserved=%08x/%08x",
+			    record_cnvi, platform_id, record_cnvr, fseq_version,
+			    reserved_major, reserved_minor);
+
+		/* The platform ID TLV is optional and defaults to NVL (0) when
+		 * absent. The record must match both the CNVi and the platform
+		 * ID.
+		 */
+		if (!selected_data && record_cnvi == cnvi &&
+		    platform_id == ver->fseq_platform_id) {
+			selected_data = sfi;
+			selected_len = sfi_len;
+		}
+
+		offset += (size_t)length + prefix_len;
+	}
+
+	if (!selected_data) {
+		bt_dev_err(hdev,
+			   "No FSEQ entry for CNVi 0x%04x platform 0x%02x",
+			   cnvi, ver->fseq_platform_id);
+		return -ENOENT;
+	}
+
+	selected->data = selected_data;
+	selected->size = selected_len;
+	bt_dev_info(hdev, "Selected FSEQ SFI: CNVi=0x%04x platform=0x%02x",
+		    cnvi, ver->fseq_platform_id);
+
+	return 0;
+}
+
+static int btintel_wait_fseq_execution(struct hci_dev *hdev)
+{
+	struct btintel_data *data = hci_get_priv(hdev);
+	u8 result;
+	int err;
+
+	err = btintel_wait_on_flag_timeout(hdev, INTEL_FSEQ_EXECUTING,
+					   TASK_INTERRUPTIBLE,
+					   HCI_CMD_TIMEOUT);
+	if (err) {
+		btintel_clear_flag(hdev, INTEL_FSEQ_EXECUTING);
+		bt_dev_err(hdev, "FSEQ execution event timeout or interruption");
+		return err == -EINTR ? err : -ETIMEDOUT;
+	}
+
+	result = READ_ONCE(data->fseq_exec_result);
+	if (result != BTINTEL_FSEQ_EXECUTED_SUCCESS) {
+		bt_dev_err(hdev, "FSEQ execution failed (result 0x%02x)",
+			   result);
+		return -EIO;
+	}
+
+	bt_dev_info(hdev, "FSEQ execution succeeded, version 0x%08x",
+		    READ_ONCE(data->fseq_version));
+
+	return 0;
+}
+
+static int btintel_download_fseq(struct hci_dev *hdev,
+				 const struct intel_version_tlv *ver,
+				 u32 *boot_param)
+{
+	struct btintel_data *data = hci_get_priv(hdev);
+	const struct firmware *bundle;
+	struct firmware selected = {};
+	char fwname[128];
+	ktime_t calltime;
+	u32 cnvi, cnvr;
+	int err;
+
+	cnvi = INTEL_CNVX_TOP_PACK_SWAB(INTEL_CNVX_TOP_TYPE(ver->cnvi_top),
+					INTEL_CNVX_TOP_STEP(ver->cnvi_top));
+	cnvr = INTEL_CNVX_TOP_PACK_SWAB(INTEL_CNVX_TOP_TYPE(ver->cnvr_top),
+					INTEL_CNVX_TOP_STEP(ver->cnvr_top));
+	snprintf(fwname, sizeof(fwname),
+		 "intel/ibt-%04x-%04x-pci-fseq.sfi", cnvi, cnvr);
+
+	err = firmware_request_nowarn(&bundle, fwname, &hdev->dev);
+	if (err) {
+		bt_dev_err(hdev, "Failed to load FSEQ pack %s (%d)",
+			   fwname, err);
+		return err;
+	}
+
+	bt_dev_info(hdev, "Found FSEQ pack: %s", fwname);
+	err = btintel_select_fseq(hdev, bundle, ver, &selected);
+	if (err)
+		goto done;
+
+	/* Enough to read the CSS version; the common download path validates
+	 * the full header length for that version.
+	 */
+	if (selected.size < CSS_HEADER_OFFSET + sizeof(u32)) {
+		bt_dev_err(hdev, "FSEQ SFI is too small (%zu bytes)",
+			   selected.size);
+		err = -EBADF;
+		goto done;
+	}
+
+	WRITE_ONCE(data->fseq_exec_result, BTINTEL_FSEQ_EXECUTED_FAILURE);
+	WRITE_ONCE(data->fseq_version, 0);
+	btintel_clear_flag(hdev, INTEL_FIRMWARE_FAILED);
+	btintel_set_flag(hdev, INTEL_FSEQ_EXECUTING);
+	btintel_set_flag(hdev, INTEL_DOWNLOADING);
+	calltime = ktime_get();
+
+	err = btintel_download_fw_tlv(hdev, ver, &selected, boot_param,
+				      INTEL_HW_VARIANT(ver->cnvi_bt),
+				      ver->sbe_type, false);
+	if (err)
+		goto clear_flags;
+
+	err = btintel_download_wait(hdev, calltime, 5000);
+	if (err)
+		goto clear_flags;
+
+	err = btintel_wait_fseq_execution(hdev);
+	goto done;
+
+clear_flags:
+	btintel_clear_flag(hdev, INTEL_DOWNLOADING);
+	btintel_clear_flag(hdev, INTEL_FSEQ_EXECUTING);
+done:
+	release_firmware(bundle);
+	return err;
+}
+
 int btintel_bootloader_setup_tlv(struct hci_dev *hdev,
 				 struct intel_version_tlv *ver)
 {
@@ -4000,6 +4281,17 @@ int btintel_bootloader_setup_tlv(struct hci_dev *hdev,
 
 	/* Resolve UEFI variable trust before DSBR and SAR consume them */
 	btintel_get_guid_lock_status(hdev);
+
+	/* A previous setup attempt may have failed at the FSEQ stage and left
+	 * the controller in IML. FSEQ must still run before operational
+	 * firmware is prepared, so handle it here for that initial state.
+	 */
+	if (hdev->bus == HCI_PCI && ver->img_type == BTINTEL_IMG_IML &&
+	    ver->fseq_download_required == BTINTEL_FSEQ_DOWNLOAD_REQUIRED) {
+		err = btintel_download_fseq(hdev, ver, &boot_param);
+		if (err)
+			return err;
+	}
 
 	/* Legacy unlocker flow (BlazarI / BlazarIW / BlazarU / Gale Peak):
 	 * Boot ROM -> unlocker.sfi -> IML -> OPFW
@@ -4053,6 +4345,19 @@ int btintel_bootloader_setup_tlv(struct hci_dev *hdev,
 	if (hw_variant >= BTINTEL_HWID_SCP &&
 	    ver->api_lock && ver->unlock_policy == 1) {
 		err = btintel_try_load_unlocker(hdev, ver);
+		if (err)
+			return err;
+	}
+
+	/* IML download is common to all controllers. Whether FSEQ is required is
+	 * reported only by the Read Version after IML boot, so check it here,
+	 * before downloading operational firmware. FSEQ applies to PCIe only;
+	 * USB setup is unchanged. It was already handled above if setup started
+	 * in IML, in which case the controller is no longer in IML here.
+	 */
+	if (hdev->bus == HCI_PCI && ver->img_type == BTINTEL_IMG_IML &&
+	    ver->fseq_download_required == BTINTEL_FSEQ_DOWNLOAD_REQUIRED) {
+		err = btintel_download_fseq(hdev, ver, &boot_param);
 		if (err)
 			return err;
 	}
