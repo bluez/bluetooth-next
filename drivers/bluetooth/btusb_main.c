@@ -1849,7 +1849,8 @@ static void btusb_isoc_complete(struct urb *urb)
 
 			if (btusb_recv_isoc(data, urb->transfer_buffer + offset,
 					    length) < 0) {
-				bt_dev_err(hdev, "corrupted SCO packet");
+				bt_dev_err_ratelimited(hdev,
+						       "corrupted SCO packet");
 				hdev->stat.err_rx++;
 			}
 		}
