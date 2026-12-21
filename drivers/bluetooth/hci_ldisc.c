@@ -185,6 +185,7 @@ restart:
 	if (test_bit(HCI_UART_TX_WAKEUP, &hu->tx_state))
 		goto restart;
 
+	smp_mb__after_atomic();
 	wake_up_bit(&hu->tx_state, HCI_UART_SENDING);
 }
 
