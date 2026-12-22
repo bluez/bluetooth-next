@@ -4027,7 +4027,10 @@ static void hci_sched_iso(struct hci_dev *hdev, __u8 type)
 
 	BT_DBG("%s", hdev->name);
 
-	if (!hci_conn_num(hdev, type))
+	/* A PA_LINK exists on a controller without ISO buffers, which has
+	 * nothing to send and nothing which could time out.
+	 */
+	if (!hdev->iso_mtu || !hci_conn_num(hdev, type))
 		return;
 
 	cnt = &hdev->iso_cnt;

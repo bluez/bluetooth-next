@@ -1054,8 +1054,15 @@ static struct hci_conn *__hci_conn_add(struct hci_dev *hdev, int type,
 		break;
 	case CIS_LINK:
 	case BIS_LINK:
-	case PA_LINK:
 		if (!hdev->iso_mtu)
+			return ERR_PTR(-ECONNREFUSED);
+		irk = hci_get_irk(hdev, dst, dst_type);
+		break;
+	case PA_LINK:
+		/* The train of an advertiser carries no ISO data. The
+		 * synchronization to a train belongs to an ISO socket.
+		 */
+		if (!hdev->iso_mtu && role != HCI_ROLE_MASTER)
 			return ERR_PTR(-ECONNREFUSED);
 		irk = hci_get_irk(hdev, dst, dst_type);
 		break;
