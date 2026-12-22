@@ -54,7 +54,13 @@ static void rfcomm_sk_data_ready(struct rfcomm_dlc *d, struct sk_buff *skb)
 		return;
 	}
 
-	atomic_add(skb->len, &sk->sk_rmem_alloc);
+	if (atomic_add_return(skb->len, &sk->sk_rmem_alloc) > READ_ONCE(sk->sk_rcvbuf)) {
+		atomic_sub(skb->len, &sk->sk_rmem_alloc);
+		rfcomm_dlc_throttle(d);
+		kfree_skb(skb);
+		return;
+	}
+
 	skb_queue_tail(&sk->sk_receive_queue, skb);
 	sk->sk_data_ready(sk);
 
