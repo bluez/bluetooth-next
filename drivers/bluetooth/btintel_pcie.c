@@ -12,6 +12,7 @@
 #include <linux/firmware.h>
 #include <linux/overflow.h>
 #include <linux/pci.h>
+#include <linux/pm_runtime.h>
 #include <linux/string.h>
 #include <linux/wait.h>
 #include <linux/delay.h>
@@ -886,9 +887,11 @@ static int btintel_pcie_submit_rx(struct btintel_pcie_data *data)
 	 * buffer
 	 */
 	btintel_pcie_prepare_rx(rxq, frbd_index);
+	dma_wmb();
 
 	frbd_index = (frbd_index + 1) % rxq->count;
 	data->ia.tr_hia[BTINTEL_PCIE_RXQ_NUM] = frbd_index;
+	dma_wmb();
 	ipc_print_ia_ring(data->hdev, &data->ia, BTINTEL_PCIE_RXQ_NUM);
 
 	/* Set the doorbell to notify the device */
@@ -4088,12 +4091,9 @@ static int btintel_pcie_config_pcie(struct pci_dev *pdev,
 
 	pci_set_master(pdev);
 
-	err = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(64));
-	if (err) {
-		err = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
-		if (err)
-			return err;
-	}
+	err = dma_set_mask_and_coherent(&pdev->dev, DMA_BIT_MASK(32));
+	if (err)
+		return err;
 
 	data->base_addr = pcim_iomap_region(pdev, 0, KBUILD_MODNAME);
 	if (IS_ERR(data->base_addr))
@@ -4514,8 +4514,13 @@ exit_error:
 static int btintel_pcie_open(struct hci_dev *hdev)
 {
 	struct btintel_pcie_data *data = hci_get_drvdata(hdev);
+	int err;
 
 	bt_dev_dbg(hdev, "");
+
+	err = pm_runtime_resume_and_get(&data->pdev->dev);
+	if (err < 0)
+		return err;
 
 	/* Fatal error test mode: send the post-setup injection that was
 	 * deferred because HCI was down.
@@ -4528,7 +4533,12 @@ static int btintel_pcie_open(struct hci_dev *hdev)
 
 static int btintel_pcie_close(struct hci_dev *hdev)
 {
+	struct btintel_pcie_data *data = hci_get_drvdata(hdev);
+
 	bt_dev_dbg(hdev, "");
+
+	pm_runtime_mark_last_busy(&data->pdev->dev);
+	pm_runtime_put_autosuspend(&data->pdev->dev);
 
 	return 0;
 }
@@ -6225,9 +6235,18 @@ static int btintel_pcie_probe(struct pci_dev *pdev,
 	if (err)
 		goto exit_error;
 
+	pm_runtime_set_autosuspend_delay(&pdev->dev, 1000);
+	pm_runtime_use_autosuspend(&pdev->dev);
+
 	err = btintel_pcie_setup_hdev(data);
-	if (err)
+	if (err) {
+		pm_runtime_dont_use_autosuspend(&pdev->dev);
 		goto exit_error;
+	}
+
+	pm_runtime_mark_last_busy(&pdev->dev);
+	pm_runtime_allow(&pdev->dev);
+	pm_runtime_put_autosuspend(&pdev->dev);
 
 	data->yoyo.hdev = data->hdev;
 	bt_dev_dbg(data->hdev, "cnvi: 0x%8.8x cnvr: 0x%8.8x", data->cnvi,
@@ -6263,6 +6282,10 @@ static void btintel_pcie_remove(struct pci_dev *pdev)
 		BT_WARN("PCI driver data is NULL, aborting remove");
 		return;
 	}
+
+	pm_runtime_forbid(&pdev->dev);
+	pm_runtime_get_sync(&pdev->dev);
+	pm_runtime_dont_use_autosuspend(&pdev->dev);
 
 	/* Permanently block all dump triggers and drain the workers before
 	 * tearing down. Must run before disable_work_sync(&reset_work) so
@@ -6789,13 +6812,37 @@ static int btintel_pcie_thaw(struct device *dev)
 	return btintel_pcie_resume_event(dev, PMSG_THAW);
 }
 
+static int btintel_pcie_runtime_suspend(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct btintel_pcie_data *data = pci_get_drvdata(pdev);
+
+	if (test_bit(BTINTEL_PCIE_CORE_HALTED, &data->flags) ||
+	    test_bit(BTINTEL_PCIE_RECOVERY_IN_PROGRESS, &data->flags))
+		return -EBUSY;
+
+	if (data->alive_intr_ctxt != BTINTEL_PCIE_D0)
+		return -EBUSY;
+
+	return btintel_pcie_set_dxstate(data, BTINTEL_PCIE_STATE_D3_HOT);
+}
+
+static int btintel_pcie_runtime_resume(struct device *dev)
+{
+	struct pci_dev *pdev = to_pci_dev(dev);
+	struct btintel_pcie_data *data = pci_get_drvdata(pdev);
+
+	return btintel_pcie_set_dxstate(data, BTINTEL_PCIE_STATE_D0);
+}
+
 static const struct dev_pm_ops btintel_pcie_pm_ops = {
-	.suspend = btintel_pcie_suspend,
-	.resume = btintel_pcie_resume,
+	SYSTEM_SLEEP_PM_OPS(btintel_pcie_suspend, btintel_pcie_resume)
 	.freeze = btintel_pcie_freeze,
 	.thaw = btintel_pcie_thaw,
 	.poweroff = btintel_pcie_hibernate,
 	.restore = btintel_pcie_restore,
+	RUNTIME_PM_OPS(btintel_pcie_runtime_suspend,
+		       btintel_pcie_runtime_resume, NULL)
 };
 
 static struct pci_driver btintel_pcie_driver = {
@@ -6803,7 +6850,7 @@ static struct pci_driver btintel_pcie_driver = {
 	.id_table = btintel_pcie_table,
 	.probe = btintel_pcie_probe,
 	.remove = btintel_pcie_remove,
-	.driver.pm = pm_sleep_ptr(&btintel_pcie_pm_ops),
+	.driver.pm = pm_ptr(&btintel_pcie_pm_ops),
 	.dev_groups = btintel_pcie_groups,
 #ifdef CONFIG_DEV_COREDUMP
 	.driver.coredump = btintel_pcie_coredump
