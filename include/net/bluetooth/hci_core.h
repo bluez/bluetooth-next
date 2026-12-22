@@ -846,6 +846,7 @@ struct hci_conn {
 	void		*l2cap_data __guarded_by(&proto_lock, &hdev->lock);
 	void		*sco_data;
 	void		*iso_data __guarded_by(&proto_lock);
+	void		*pa_data;
 
 	struct list_head link_list;
 	struct hci_conn	*parent;

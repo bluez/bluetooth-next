@@ -1,0 +1,40 @@
+/* SPDX-License-Identifier: GPL-2.0 */
+/*
+ * BlueZ - Bluetooth protocol stack for Linux
+ */
+
+#ifndef __PA_H
+#define __PA_H
+
+/* A socket is one periodic advertising train. bind() takes the address of
+ * the controller and the advertising SID of the train, connect() to
+ * BDADDR_ANY starts the train on that controller.
+ */
+struct sockaddr_pa {
+	sa_family_t	pa_family;
+	bdaddr_t	pa_bdaddr;
+	__u8		pa_bdaddr_type;
+	__u8		pa_sid;
+};
+
+/* BT_PA_PARAMS, in the units of LE Set Periodic Advertising Parameters. With
+ * num_subevents 0 the train is plain periodic advertising, otherwise
+ * Periodic Advertising with Responses.
+ *
+ * New fields are added at the end of this struct, as for struct
+ * bt_iso_qos_ext: version tells which fields are valid.
+ */
+#define BT_PA_PARAMS_VERSION_1	0x0001
+
+struct bt_pa_params {
+	__u16	version;
+	__u16	min_interval;		/* 1.25 ms */
+	__u16	max_interval;		/* 1.25 ms */
+	__u8	num_subevents;
+	__u8	subevent_interval;	/* 1.25 ms */
+	__u8	response_slot_delay;	/* 1.25 ms */
+	__u8	response_slot_spacing;	/* 0.125 ms */
+	__u8	num_response_slots;
+};
+
+#endif /* __PA_H */
