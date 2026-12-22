@@ -108,6 +108,20 @@ static int pa_start_sync(struct hci_dev *hdev, void *data)
 
 	hci_dev_unlock(hdev);
 
+	if (params.num_subevents) {
+		struct hci_cp_le_set_per_adv_params_v2 cp = {
+			.min_interval = cpu_to_le16(params.min_interval),
+			.max_interval = cpu_to_le16(params.max_interval),
+			.num_subevents = params.num_subevents,
+			.subevent_interval = params.subevent_interval,
+			.response_slot_delay = params.response_slot_delay,
+			.response_slot_spacing = params.response_slot_spacing,
+			.num_response_slots = params.num_response_slots,
+		};
+
+		return hci_start_pawr_sync(hdev, PA_INSTANCE, &cp);
+	}
+
 	return hci_start_per_adv_sync(hdev, PA_INSTANCE, sid, 0, NULL,
 				      MGMT_ADV_FLAG_SEC_1M,
 				      params.min_interval,
@@ -197,6 +211,45 @@ static void pa_disconn_cfm(struct hci_conn *hcon, __u8 reason)
 	pa_conn_del(hcon, bt_to_errno(reason));
 }
 
+/* An event of the train on the advertising set handle, for its socket */
+void pa_recv(struct hci_dev *hdev, u8 handle, u8 type, const void *data,
+	     u16 len)
+{
+	struct hci_conn *hcon;
+	struct adv_info *adv;
+	struct sk_buff *skb;
+	struct sock *sk;
+
+	hci_dev_lock(hdev);
+
+	if (!hci_dev_test_flag(hdev, HCI_LE_PA_TRAIN))
+		goto unlock;
+
+	adv = hci_find_adv_instance(hdev, PA_INSTANCE);
+	if (!adv || adv->handle != handle)
+		goto unlock;
+
+	hcon = hci_conn_hash_lookup_role(hdev, PA_LINK, HCI_ROLE_MASTER,
+					 BDADDR_ANY);
+	sk = hcon ? hcon->pa_data : NULL;
+	if (!sk)
+		goto unlock;
+
+	skb = bt_skb_alloc(sizeof(type) + len, GFP_KERNEL);
+	if (!skb)
+		goto unlock;
+
+	skb_put_u8(skb, type);
+	skb_put_data(skb, data, len);
+
+	/* Dropped if the socket does not read its messages */
+	if (sock_queue_rcv_skb(sk, skb))
+		kfree_skb(skb);
+
+unlock:
+	hci_dev_unlock(hdev);
+}
+
 /* Set Low Energy off ends the train of a controller. It forgets the
  * advertising instances and leaves their sets to the controller, so the
  * set of the train is removed here, before that.
@@ -263,7 +316,8 @@ static int pa_start(struct sock *sk, struct hci_dev *hdev)
 	}
 
 	if (!hci_dev_test_flag(hdev, HCI_LE_ENABLED) ||
-	    !ext_adv_capable(hdev) || !per_adv_capable(hdev)) {
+	    !ext_adv_capable(hdev) || !per_adv_capable(hdev) ||
+	    (pi->params.num_subevents && !pawr_adv_capable(hdev))) {
 		err = -EOPNOTSUPP;
 		goto unlock;
 	}
@@ -453,9 +507,12 @@ static int pa_sock_setsockopt(struct socket *sock, int level, int optname,
 			break;
 		}
 
-		/* Periodic Advertising with Responses is not supported */
-		if (params.num_subevents) {
-			err = -EOPNOTSUPP;
+		/* The controller checks the parameters of the subevents.
+		 * Their number is checked here, as data for a subevent is
+		 * checked against it.
+		 */
+		if (params.num_subevents > 0x80) {
+			err = -EINVAL;
 			break;
 		}
 
@@ -515,20 +572,69 @@ static int pa_data_sync(struct hci_dev *hdev, void *data)
 	return hci_set_per_adv_data_sync(hdev, PA_INSTANCE);
 }
 
-/* A message is the periodic advertising data of the train from now on */
+static int pa_subevent_data_sync(struct hci_dev *hdev, void *data)
+{
+	struct sk_buff *skb = data;
+
+	return hci_set_per_adv_subevent_data_sync(hdev, PA_INSTANCE,
+						  skb->data[0], skb->data + 1,
+						  skb->len - 1);
+}
+
+/* The data of subevents, as LE Set Periodic Advertising Subevent Data takes
+ * it after its handle: their number, 1 to 15, and for each of them a struct
+ * hci_le_per_adv_subevent_data. The controller is the one to know which
+ * subevents it has asked for.
+ */
+static bool pa_subevent_data_valid(const struct bt_pa_params *params,
+				   const u8 *data, size_t len)
+{
+	const struct hci_le_per_adv_subevent_data *sub;
+	u8 num;
+
+	if (!len)
+		return false;
+
+	num = *data++;
+	len--;
+
+	if (!num || num > 0x0f)
+		return false;
+
+	while (num--) {
+		sub = (const void *)data;
+
+		if (len < sizeof(*sub) || len - sizeof(*sub) < sub->data_len)
+			return false;
+
+		if (sub->subevent >= params->num_subevents ||
+		    sub->response_slot_start + sub->response_slot_count >
+		    params->num_response_slots)
+			return false;
+
+		data += sizeof(*sub) + sub->data_len;
+		len -= sizeof(*sub) + sub->data_len;
+	}
+
+	return !len;
+}
+
+/* A message is the periodic advertising data of the train from now on, or
+ * the data of subevents if the train has subevents.
+ */
 static int pa_sock_sendmsg(struct socket *sock, struct msghdr *msg,
 			   size_t len)
 {
+	struct bt_pa_params *params = &pa_pi(sock->sk)->params;
 	struct sock *sk = sock->sk;
+	hci_cmd_sync_work_func_t func;
 	struct hci_dev *hdev;
 	struct sk_buff *skb;
+	size_t max;
 	int err;
 
 	if (msg->msg_flags & MSG_OOB)
 		return -EOPNOTSUPP;
-
-	if (len > HCI_MAX_PER_AD_LENGTH)
-		return -EMSGSIZE;
 
 	/* The start of the train sets its data, so not before that */
 	lock_sock(sk);
@@ -538,6 +644,18 @@ static int pa_sock_sendmsg(struct socket *sock, struct msghdr *msg,
 	if (!hdev)
 		return -ENOTCONN;
 
+	/* The parameters are not changed anymore once connect() was called */
+	if (params->num_subevents) {
+		func = pa_subevent_data_sync;
+		max = 1 + HCI_MAX_PER_ADV_SUBEVENT_DATA_LEN;
+	} else {
+		func = pa_data_sync;
+		max = HCI_MAX_PER_AD_LENGTH;
+	}
+
+	if (len > max)
+		return -EMSGSIZE;
+
 	/* Counted against the send buffer of the socket until its command
 	 * was sent, which limits what a socket can queue.
 	 */
@@ -545,12 +663,17 @@ static int pa_sock_sendmsg(struct socket *sock, struct msghdr *msg,
 	if (IS_ERR(skb))
 		return PTR_ERR(skb);
 
+	if (params->num_subevents &&
+	    !pa_subevent_data_valid(params, skb->data, skb->len)) {
+		kfree_skb(skb);
+		return -EINVAL;
+	}
+
 	hci_dev_lock(hdev);
 
 	/* The train may have ended meanwhile */
 	if (pa_pi(sk)->hcon)
-		err = hci_cmd_sync_queue(hdev, pa_data_sync, skb,
-					 pa_send_destroy);
+		err = hci_cmd_sync_queue(hdev, func, skb, pa_send_destroy);
 	else
 		err = -ENOTCONN;
 
@@ -608,6 +731,11 @@ static int pa_sock_release(struct socket *sock)
 	return 0;
 }
 
+static void pa_sock_destruct(struct sock *sk)
+{
+	skb_queue_purge(&sk->sk_receive_queue);
+}
+
 static struct proto pa_proto = {
 	.name		= "PA",
 	.owner		= THIS_MODULE,
@@ -630,6 +758,7 @@ static int pa_sock_create(struct net *net, struct socket *sock, int protocol,
 	if (!sk)
 		return -ENOMEM;
 
+	sk->sk_destruct = pa_sock_destruct;
 	sk->sk_sndtimeo = PA_CONN_TIMEOUT;
 
 	pa_pi(sk)->src_type = BDADDR_LE_PUBLIC;
@@ -650,7 +779,7 @@ static const struct proto_ops pa_sock_ops = {
 	.accept		= sock_no_accept,
 	.getname	= sock_no_getname,
 	.sendmsg	= pa_sock_sendmsg,
-	.recvmsg	= sock_no_recvmsg,
+	.recvmsg	= bt_sock_recvmsg,
 	.poll		= bt_sock_poll,
 	.ioctl		= bt_sock_ioctl,
 	.mmap		= sock_no_mmap,
