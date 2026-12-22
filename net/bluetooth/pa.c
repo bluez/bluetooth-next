@@ -486,6 +486,84 @@ done:
 	return err;
 }
 
+static void pa_send_destroy(struct hci_dev *hdev, void *data, int err)
+{
+	kfree_skb(data);
+}
+
+/* The data is that of the train the message was sent to: the removal of its
+ * instance is queued after this.
+ */
+static int pa_data_sync(struct hci_dev *hdev, void *data)
+{
+	struct sk_buff *skb = data;
+	struct adv_info *adv;
+
+	hci_dev_lock(hdev);
+
+	adv = hci_find_adv_instance(hdev, PA_INSTANCE);
+	if (adv) {
+		memcpy(adv->per_adv_data, skb->data, skb->len);
+		adv->per_adv_data_len = skb->len;
+	}
+
+	hci_dev_unlock(hdev);
+
+	if (!adv)
+		return 0;
+
+	return hci_set_per_adv_data_sync(hdev, PA_INSTANCE);
+}
+
+/* A message is the periodic advertising data of the train from now on */
+static int pa_sock_sendmsg(struct socket *sock, struct msghdr *msg,
+			   size_t len)
+{
+	struct sock *sk = sock->sk;
+	struct hci_dev *hdev;
+	struct sk_buff *skb;
+	int err;
+
+	if (msg->msg_flags & MSG_OOB)
+		return -EOPNOTSUPP;
+
+	if (len > HCI_MAX_PER_AD_LENGTH)
+		return -EMSGSIZE;
+
+	/* The start of the train sets its data, so not before that */
+	lock_sock(sk);
+	hdev = sk->sk_state == BT_CONNECTED ? pa_pi(sk)->hdev : NULL;
+	release_sock(sk);
+
+	if (!hdev)
+		return -ENOTCONN;
+
+	/* Counted against the send buffer of the socket until its command
+	 * was sent, which limits what a socket can queue.
+	 */
+	skb = bt_skb_sendmsg(sk, msg, len, len, 0, 0);
+	if (IS_ERR(skb))
+		return PTR_ERR(skb);
+
+	hci_dev_lock(hdev);
+
+	/* The train may have ended meanwhile */
+	if (pa_pi(sk)->hcon)
+		err = hci_cmd_sync_queue(hdev, pa_data_sync, skb,
+					 pa_send_destroy);
+	else
+		err = -ENOTCONN;
+
+	hci_dev_unlock(hdev);
+
+	if (err) {
+		kfree_skb(skb);
+		return err;
+	}
+
+	return len;
+}
+
 static int pa_sock_release(struct socket *sock)
 {
 	struct sock *sk = sock->sk;
@@ -571,7 +649,7 @@ static const struct proto_ops pa_sock_ops = {
 	.listen		= sock_no_listen,
 	.accept		= sock_no_accept,
 	.getname	= sock_no_getname,
-	.sendmsg	= sock_no_sendmsg,
+	.sendmsg	= pa_sock_sendmsg,
 	.recvmsg	= sock_no_recvmsg,
 	.poll		= bt_sock_poll,
 	.ioctl		= bt_sock_ioctl,
