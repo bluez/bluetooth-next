@@ -5459,6 +5459,14 @@ static struct hci_conn_params *hci_conn_params_set(struct hci_dev *hdev,
 
 	hci_pend_le_list_del_init(params);
 
+	if (!params->explicit_connect && params->conn &&
+	    auto_connect != HCI_AUTO_CONN_DIRECT &&
+	    auto_connect != HCI_AUTO_CONN_ALWAYS) {
+		hci_conn_drop(params->conn);
+		hci_conn_put(params->conn);
+		params->conn = NULL;
+	}
+
 	switch (auto_connect) {
 	case HCI_AUTO_CONN_DISABLED:
 	case HCI_AUTO_CONN_LINK_LOSS:

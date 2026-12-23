@@ -6895,6 +6895,7 @@ static struct hci_conn *check_pending_le_conn(struct hci_dev *hdev,
 {
 	struct hci_conn *conn;
 	struct hci_conn_params *params;
+	bool existing;
 
 	/* If the event is not connectable don't proceed further */
 	if (adv_type != LE_ADV_IND && adv_type != LE_ADV_DIRECT_IND)
@@ -6918,7 +6919,7 @@ static struct hci_conn *check_pending_le_conn(struct hci_dev *hdev,
 	 */
 	params = hci_pend_le_action_lookup(&hdev->pend_le_conns, addr,
 					   addr_type);
-	if (!params)
+	if (!params || params->conn)
 		return NULL;
 
 	if (!params->explicit_connect) {
@@ -6944,21 +6945,21 @@ static struct hci_conn *check_pending_le_conn(struct hci_dev *hdev,
 		}
 	}
 
+	existing = !!hci_conn_hash_lookup_le(hdev, addr, addr_type);
+
 	conn = hci_connect_le(hdev, addr, addr_type, addr_resolved,
 			      BT_SECURITY_LOW, hdev->def_le_autoconnect_timeout,
 			      HCI_ROLE_MASTER, phy, sec_phy);
 	if (!IS_ERR(conn)) {
-		/* If HCI_AUTO_CONN_EXPLICIT is set, conn is already owned
-		 * by higher layer that tried to connect, if no then
-		 * store the pointer since we don't really have any
-		 * other owner of the object besides the params that
-		 * triggered it. This way we can abort the connection if
-		 * the parameters get removed and keep the reference
-		 * count consistent once the connection is established.
+		/* If an existing connection was reused for an explicit
+		 * connect, the higher layer already owns a reference;
+		 * otherwise params->conn takes ownership of the reference
+		 * returned by hci_connect_le().
 		 */
-
-		if (!params->explicit_connect)
+		if (!existing || !params->explicit_connect)
 			params->conn = hci_conn_get(conn);
+		else
+			hci_conn_drop(conn);
 
 		return conn;
 	}
