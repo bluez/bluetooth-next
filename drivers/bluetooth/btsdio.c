@@ -290,6 +290,7 @@ static int btsdio_probe(struct sdio_func *func,
 	if (func->vendor == SDIO_VENDOR_ID_BROADCOM &&
 	    !mmc_card_is_removable(func->card->host)) {
 		switch (func->device) {
+		case SDIO_DEVICE_ID_BROADCOM_4335_4339:
 		case SDIO_DEVICE_ID_BROADCOM_43341:
 		case SDIO_DEVICE_ID_BROADCOM_43430:
 		case SDIO_DEVICE_ID_BROADCOM_4345:
