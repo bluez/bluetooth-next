@@ -181,7 +181,9 @@ static int virtbt_setup_realtek(struct hci_dev *hdev)
 	if (IS_ERR(skb))
 		return PTR_ERR(skb);
 
-	bt_dev_info(hdev, "ROM version %u", *((__u8 *) (skb->data + 1)));
+	if (skb->len > 1)
+		bt_dev_info(hdev, "ROM version %u",
+			    *((__u8 *)(skb->data + 1)));
 
 	kfree_skb(skb);
 	return 0;
