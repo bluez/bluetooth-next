@@ -743,28 +743,21 @@ static void smp_chan_destroy(struct l2cap_conn *conn)
 	crypto_free_kpp(smp->tfm_ecdh);
 
 	/* Ensure that we don't leave any debug key around if debug key
-	 * support hasn't been explicitly enabled.
+	 * support hasn't been explicitly enabled, and clean up any keys if
+	 * pairing failed.
 	 */
-	if (smp->ltk && smp->ltk->type == SMP_LTK_P256_DEBUG &&
-	    !hci_dev_test_flag(hcon->hdev, HCI_KEEP_DEBUG_KEYS)) {
-		list_del_rcu(&smp->ltk->list);
-		kfree_rcu(smp->ltk, rcu);
-		smp->ltk = NULL;
-	}
-
-	/* If pairing failed clean up any keys we might have */
 	if (!complete) {
-		if (smp->ltk) {
-			list_del_rcu(&smp->ltk->list);
-			kfree_rcu(smp->ltk, rcu);
-		}
-
-		if (smp->responder_ltk) {
-			list_del_rcu(&smp->responder_ltk->list);
-			kfree_rcu(smp->responder_ltk, rcu);
-		}
-
+		if (smp->ltk)
+			hci_del_ltk(hcon->hdev, smp->ltk);
+		if (smp->responder_ltk)
+			hci_del_ltk(hcon->hdev, smp->responder_ltk);
+	} else if (smp->ltk && smp->ltk->type == SMP_LTK_P256_DEBUG &&
+		   !hci_dev_test_flag(hcon->hdev, HCI_KEEP_DEBUG_KEYS)) {
+		hci_del_ltk(hcon->hdev, smp->ltk);
 	}
+
+	hci_ltk_put(smp->ltk);
+	hci_ltk_put(smp->responder_ltk);
 
 	chan->data = NULL;
 	kfree_sensitive(smp);
@@ -1014,6 +1007,78 @@ static u8 smp_random(struct smp_chan *smp)
 	return 0;
 }
 
+static void smp_notify_ltk(struct hci_dev *hdev, struct smp_ltk **ltkp,
+			   bdaddr_t *bdaddr, u8 addr_type, bool persistent)
+{
+	struct smp_ltk *old = *ltkp;
+	struct smp_ltk *new_ltk = NULL;
+	struct smp_ltk *k, *tmp;
+	bool present = false;
+
+	if (!old)
+		return;
+
+	if (old->bdaddr_type != addr_type || bacmp(&old->bdaddr, bdaddr)) {
+		new_ltk = kzalloc_obj(*new_ltk);
+		if (!new_ltk) {
+			hci_del_ltk(hdev, old);
+			return;
+		}
+	}
+
+	mutex_lock(&hdev->ltks_lock);
+
+	list_for_each_entry(k, &hdev->long_term_keys, list) {
+		if (k == old) {
+			present = true;
+			break;
+		}
+	}
+
+	if (!present) {
+		mutex_unlock(&hdev->ltks_lock);
+		kfree_sensitive(new_ltk);
+		return;
+	}
+
+	if (new_ltk) {
+		kref_init(&new_ltk->ref);
+		kref_get(&new_ltk->ref);
+		bacpy(&new_ltk->bdaddr, bdaddr);
+		new_ltk->bdaddr_type = addr_type;
+		memcpy(new_ltk->val, old->val, sizeof(new_ltk->val));
+		new_ltk->authenticated = old->authenticated;
+		new_ltk->ediv = old->ediv;
+		new_ltk->rand = old->rand;
+		new_ltk->enc_size = old->enc_size;
+		new_ltk->type = old->type;
+
+		list_replace_rcu(&old->list, &new_ltk->list);
+		hci_ltk_put(old);
+		*ltkp = new_ltk;
+		hci_ltk_put(old);
+
+		/* Drop any stale entry already keyed under the identity addr */
+		list_for_each_entry_safe(k, tmp, &hdev->long_term_keys, list) {
+			bool same_role;
+
+			if (k == new_ltk || k->bdaddr_type != addr_type ||
+			    bacmp(&k->bdaddr, bdaddr))
+				continue;
+			same_role = (k->type == SMP_LTK && new_ltk->type == SMP_LTK) ||
+				    (k->type != SMP_LTK && new_ltk->type != SMP_LTK);
+			if (smp_ltk_is_sc(k) || smp_ltk_is_sc(new_ltk) || same_role) {
+				list_del_rcu(&k->list);
+				hci_ltk_put(k);
+			}
+		}
+	}
+
+	mutex_unlock(&hdev->ltks_lock);
+
+	mgmt_new_ltk(hdev, *ltkp, persistent);
+}
+
 static void smp_notify_keys(struct l2cap_conn *conn)
 {
 	struct l2cap_chan *chan = conn->smp;
@@ -1083,17 +1148,10 @@ static void smp_notify_keys(struct l2cap_conn *conn)
 		mgmt_new_csrk(hdev, smp->responder_csrk, persistent);
 	}
 
-	if (smp->ltk) {
-		smp->ltk->bdaddr_type = hcon->dst_type;
-		bacpy(&smp->ltk->bdaddr, &hcon->dst);
-		mgmt_new_ltk(hdev, smp->ltk, persistent);
-	}
-
-	if (smp->responder_ltk) {
-		smp->responder_ltk->bdaddr_type = hcon->dst_type;
-		bacpy(&smp->responder_ltk->bdaddr, &hcon->dst);
-		mgmt_new_ltk(hdev, smp->responder_ltk, persistent);
-	}
+	smp_notify_ltk(hdev, &smp->ltk, &hcon->dst, hcon->dst_type,
+		       persistent);
+	smp_notify_ltk(hdev, &smp->responder_ltk, &hcon->dst, hcon->dst_type,
+		       persistent);
 
 	if (smp->link_key) {
 		struct link_key *key;
@@ -1145,9 +1203,10 @@ static void sc_add_ltk(struct smp_chan *smp)
 	else
 		auth = 0;
 
-	smp->ltk = hci_add_ltk(hcon->hdev, &hcon->dst, hcon->dst_type,
-			       key_type, auth, smp->tk, smp->enc_key_size,
-			       0, 0);
+	hci_ltk_put(smp->ltk);
+	smp->ltk = hci_add_ltk_ref(hcon->hdev, &hcon->dst, hcon->dst_type,
+				   key_type, auth, smp->tk, smp->enc_key_size,
+				   0, 0);
 }
 
 static void sc_generate_link_key(struct smp_chan *smp)
@@ -1307,9 +1366,10 @@ static void smp_distribute_keys(struct smp_chan *smp)
 		smp_send_cmd(conn, SMP_CMD_ENCRYPT_INFO, sizeof(enc), &enc);
 
 		authenticated = hcon->sec_level == BT_SECURITY_HIGH;
-		ltk = hci_add_ltk(hdev, &hcon->dst, hcon->dst_type,
-				  SMP_LTK_RESPONDER, authenticated, enc.ltk,
-				  smp->enc_key_size, ediv, rand);
+		ltk = hci_add_ltk_ref(hdev, &hcon->dst, hcon->dst_type,
+				      SMP_LTK_RESPONDER, authenticated, enc.ltk,
+				      smp->enc_key_size, ediv, rand);
+		hci_ltk_put(smp->responder_ltk);
 		smp->responder_ltk = ltk;
 
 		ident.ediv = ediv;
@@ -2529,11 +2589,9 @@ int smp_cancel_and_remove_pairing(struct hci_dev *hdev, bdaddr_t *bdaddr,
 				  u8 addr_type, struct hci_conn **hconp)
 {
 	struct hci_conn *hcon;
-	int err;
+	int err = -ENOENT;
 
 	lockdep_assert_held(&hdev->lock);
-
-	err = hci_remove_ltk(hdev, bdaddr, addr_type);
 
 	list_for_each_entry(hcon, &hdev->conn_hash.list, list) {
 		struct l2cap_conn *conn;
@@ -2594,12 +2652,16 @@ int smp_cancel_and_remove_pairing(struct hci_dev *hdev, bdaddr_t *bdaddr,
 		}
 
 		if (smp) {
-			/* Set keys to NULL to make sure smp_failure() does not
-			 * try to remove and free already invalidated rcu list
-			 * entries.
-			 */
-			smp->ltk = NULL;
-			smp->responder_ltk = NULL;
+			if (smp->ltk) {
+				hci_del_ltk(hdev, smp->ltk);
+				hci_ltk_put(smp->ltk);
+				smp->ltk = NULL;
+			}
+			if (smp->responder_ltk) {
+				hci_del_ltk(hdev, smp->responder_ltk);
+				hci_ltk_put(smp->responder_ltk);
+				smp->responder_ltk = NULL;
+			}
 
 			if (test_bit(SMP_FLAG_COMPLETE, &smp->flags))
 				smp_failure(conn, 0);
@@ -2625,6 +2687,8 @@ int smp_cancel_and_remove_pairing(struct hci_dev *hdev, bdaddr_t *bdaddr,
 		}
 	}
 
+	if (!hci_remove_ltk(hdev, bdaddr, addr_type))
+		err = 0;
 	hci_remove_irk(hdev, bdaddr, addr_type);
 	return err;
 }
@@ -2684,9 +2748,10 @@ static int smp_cmd_initiator_ident(struct l2cap_conn *conn, struct sk_buff *skb)
 	skb_pull(skb, sizeof(*rp));
 
 	authenticated = (hcon->sec_level == BT_SECURITY_HIGH);
-	ltk = hci_add_ltk(hdev, &hcon->dst, hcon->dst_type, SMP_LTK,
-			  authenticated, smp->tk, smp->enc_key_size,
-			  rp->ediv, rp->rand);
+	ltk = hci_add_ltk_ref(hdev, &hcon->dst, hcon->dst_type, SMP_LTK,
+			      authenticated, smp->tk, smp->enc_key_size,
+			      rp->ediv, rp->rand);
+	hci_ltk_put(smp->ltk);
 	smp->ltk = ltk;
 	if (!(smp->remote_key_dist & KEY_DIST_MASK))
 		smp_distribute_keys(smp);

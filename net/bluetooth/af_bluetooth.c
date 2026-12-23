@@ -23,6 +23,7 @@
 
 #include <linux/module.h>
 #include <linux/debugfs.h>
+#include <linux/rcupdate.h>
 #include <linux/stringify.h>
 #include <linux/sched/signal.h>
 
@@ -1012,6 +1013,8 @@ static void __exit bt_exit(void)
 	bt_leds_cleanup();
 
 	debugfs_remove_recursive(bt_debugfs);
+
+	rcu_barrier();
 }
 
 subsys_initcall(bt_init);
