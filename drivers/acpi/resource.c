@@ -751,7 +751,7 @@ static bool acpi_dev_irq_override(u32 gsi, u8 triggering, u8 polarity,
 	 * this override breaks active low IRQs on AMD Ryzen 6000 and
 	 * newer systems. Skip it.
 	 */
-	if (boot_cpu_has(X86_FEATURE_ZEN))
+	if (boot_cpu_has(X86_FEATURE_ZEN) || boot_cpu_has(X86_FEATURE_HYGON))
 		return false;
 #endif
 
