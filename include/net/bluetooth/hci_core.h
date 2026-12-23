@@ -1864,6 +1864,8 @@ static inline void *hci_get_priv(struct hci_dev *hdev)
 }
 
 struct hci_dev *hci_dev_get(int index);
+int hci_dev_srcu_read_lock(struct hci_dev *hdev, int *srcu_index);
+void hci_dev_srcu_read_unlock(struct hci_dev *hdev, int srcu_index);
 struct hci_dev *hci_get_route(bdaddr_t *dst, bdaddr_t *src, u8 src_type);
 
 struct hci_dev *hci_alloc_dev_priv(int sizeof_priv);

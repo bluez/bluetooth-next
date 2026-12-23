@@ -102,6 +102,34 @@ static void hci_dev_put_srcu(struct hci_dev *hdev, int srcu_index)
 	hci_dev_put(hdev);
 }
 
+/* Acquire the SRCU read lock for an already-pinned hdev if it is still
+ * registered in hci_dev_list, without taking or dropping a device reference.
+ */
+int hci_dev_srcu_read_lock(struct hci_dev *hdev, int *srcu_index)
+	__context_unsafe(/* conditional locking vs return */)
+{
+	struct hci_dev *d;
+	int err = -ENODEV;
+
+	read_lock(&hci_dev_list_lock);
+	list_for_each_entry(d, &hci_dev_list, list) {
+		if (d == hdev) {
+			*srcu_index = srcu_read_lock(&hdev->srcu);
+			err = 0;
+			break;
+		}
+	}
+	read_unlock(&hci_dev_list_lock);
+
+	return err;
+}
+
+void hci_dev_srcu_read_unlock(struct hci_dev *hdev, int srcu_index)
+	__context_unsafe(/* conditional locking vs return */)
+{
+	srcu_read_unlock(&hdev->srcu, srcu_index);
+}
+
 /* ---- Inquiry support ---- */
 
 bool hci_discovery_active(struct hci_dev *hdev)
