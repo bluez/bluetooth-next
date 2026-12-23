@@ -188,7 +188,7 @@ static void init_hygon(struct cpuinfo_x86 *c)
 	init_spectral_chicken(c);
 	 */
 
-	set_cpu_cap(c, X86_FEATURE_ZEN);
+	set_cpu_cap(c, X86_FEATURE_HYGON);
 	set_cpu_cap(c, X86_FEATURE_CPB);
 
 	cpu_detect_cache_sizes(c);
