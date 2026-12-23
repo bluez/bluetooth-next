@@ -2757,18 +2757,25 @@ static int l2cap_segment_le_sdu(struct l2cap_chan *chan,
 	return 0;
 }
 
-static void l2cap_le_flowctl_send(struct l2cap_chan *chan)
+static void __l2cap_le_flowctl_send(struct l2cap_chan *chan)
 {
 	int sent = 0;
+
+	lockdep_assert_held(&chan->tx_q.lock);
 
 	BT_DBG("chan %p", chan);
 
 	/* Hold the data while a security upgrade is pending */
-	if (chan->state != BT_CONNECTED)
+	if (chan->state != BT_CONNECTED || test_bit(FLAG_DEL, &chan->flags))
 		return;
 
-	while (chan->tx_credits && !skb_queue_empty(&chan->tx_q)) {
-		l2cap_do_send(chan, skb_dequeue(&chan->tx_q));
+	while (chan->tx_credits) {
+		struct sk_buff *skb = __skb_dequeue(&chan->tx_q);
+
+		if (!skb)
+			break;
+
+		l2cap_do_send(chan, skb);
 		chan->tx_credits--;
 		sent++;
 	}
@@ -2834,27 +2841,31 @@ int l2cap_chan_send(struct l2cap_chan *chan, struct msghdr *msg, size_t len,
 		__skb_queue_head_init(&seg_queue);
 
 		err = l2cap_segment_le_sdu(chan, &seg_queue, msg, len);
-
-		/* Data queued while a security upgrade is pending is held
-		 * by l2cap_le_flowctl_send() until it completes.
-		 */
-		if (chan->state != BT_CONNECTED &&
-		    !l2cap_chan_security_pending(chan)) {
-			__skb_queue_purge(&seg_queue);
-			err = -ENOTCONN;
-		}
-
 		if (err)
 			return err;
+
+		/* Data queued while a security upgrade is pending is held
+		 * by __l2cap_le_flowctl_send() until it completes.
+		 */
+		spin_lock_bh(&chan->tx_q.lock);
+		if (test_bit(FLAG_DEL, &chan->flags) ||
+		    (chan->state != BT_CONNECTED &&
+		     !l2cap_chan_security_pending(chan))) {
+			spin_unlock_bh(&chan->tx_q.lock);
+			__skb_queue_purge(&seg_queue);
+			return -ENOTCONN;
+		}
 
 		l2cap_tx_timestamp_seg(&seg_queue, sockc, len);
 
 		skb_queue_splice_tail_init(&seg_queue, &chan->tx_q);
-
-		l2cap_le_flowctl_send(chan);
-
+		__l2cap_le_flowctl_send(chan);
+		/* Suspend under tx_q.lock so that this cannot be reordered
+		 * after a resume() issued by l2cap_le_credits().
+		 */
 		if (!chan->tx_credits)
 			chan->ops->suspend(chan);
+		spin_unlock_bh(&chan->tx_q.lock);
 
 		err = len;
 
@@ -5633,8 +5644,10 @@ static inline int l2cap_le_credits(struct l2cap_conn *conn,
 	    l2cap_chan_ecred_rsp_pending(chan))
 		goto unlock;
 
+	spin_lock_bh(&chan->tx_q.lock);
 	max_credits = LE_FLOWCTL_MAX_CREDITS - chan->tx_credits;
 	if (credits > max_credits) {
+		spin_unlock_bh(&chan->tx_q.lock);
 		BT_ERR("LE credits overflow");
 		l2cap_send_disconn_req(chan, ECONNRESET);
 
@@ -5649,14 +5662,20 @@ static inline int l2cap_le_credits(struct l2cap_conn *conn,
 	/* Don't resume a channel with a pending security upgrade, it is
 	 * resumed by l2cap_security_cfm() once the upgrade completes.
 	 */
-	if (chan->state != BT_CONNECTED)
+	if (chan->state != BT_CONNECTED) {
+		spin_unlock_bh(&chan->tx_q.lock);
 		goto unlock;
+	}
 
 	/* Resume sending */
-	l2cap_le_flowctl_send(chan);
+	__l2cap_le_flowctl_send(chan);
 
-	if (chan->tx_credits)
+	if (chan->tx_credits) {
+		spin_unlock_bh(&chan->tx_q.lock);
 		chan->ops->resume(chan);
+	} else {
+		spin_unlock_bh(&chan->tx_q.lock);
+	}
 
 unlock:
 	l2cap_chan_unlock(chan);
@@ -7443,13 +7462,19 @@ void l2cap_chan_rx_avail(struct l2cap_chan *chan, ssize_t rx_avail)
  */
 bool l2cap_chan_security_resume(struct l2cap_chan *chan)
 {
+	bool has_credits;
+
 	chan->state = BT_CONNECTED;
 	clear_bit(FLAG_PENDING_SECURITY, &chan->flags);
 
-	l2cap_le_flowctl_send(chan);
+	spin_lock_bh(&chan->tx_q.lock);
+	__l2cap_le_flowctl_send(chan);
+	has_credits = chan->tx_credits;
+	spin_unlock_bh(&chan->tx_q.lock);
+
 	l2cap_chan_le_send_credits(chan);
 
-	return chan->tx_credits;
+	return has_credits;
 }
 
 static int l2cap_ecred_recv(struct l2cap_chan *chan, struct sk_buff *skb)
