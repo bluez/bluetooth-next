@@ -6369,6 +6369,9 @@ int hci_dev_close_sync(struct hci_dev *hdev)
 	 */
 	drain_workqueue(hdev->workqueue);
 
+	/* The train of a PA socket ends with the controller */
+	pa_train_drop(hdev);
+
 	hci_dev_lock(hdev);
 
 	hci_discovery_set_state(hdev, DISCOVERY_STOPPED);
@@ -6837,6 +6840,9 @@ static int hci_power_off_sync(struct hci_dev *hdev)
 		if (err)
 			goto out;
 	}
+
+	/* The train of a PA socket ends before the sets are cleared */
+	pa_train_end_sync(hdev, HCI_ERROR_REMOTE_POWER_OFF);
 
 	err = hci_clear_adv_sync(hdev, NULL, false);
 	if (err)
@@ -7308,6 +7314,9 @@ int hci_suspend_sync(struct hci_dev *hdev)
 
 	/* Mark device as suspended */
 	hdev->suspended = true;
+
+	/* The train of a PA socket ends before the controller sleeps */
+	pa_train_end_sync(hdev, HCI_ERROR_REMOTE_POWER_OFF);
 
 	/* Pause discovery if not already stopped */
 	hci_pause_discovery_sync(hdev);
