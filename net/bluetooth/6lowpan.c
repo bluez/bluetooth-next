@@ -664,7 +664,7 @@ static struct l2cap_chan *chan_create(void)
 	l2cap_chan_set_defaults(chan, NULL);
 
 	chan->chan_type = L2CAP_CHAN_CONN_ORIENTED;
-	chan->mode = L2CAP_MODE_LE_FLOWCTL;
+	WRITE_ONCE(chan->mode, L2CAP_MODE_LE_FLOWCTL);
 	chan->imtu = 1280;
 
 	return chan;

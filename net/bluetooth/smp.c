@@ -3424,7 +3424,7 @@ create_chan:
 	}
 
 	chan->state = BT_LISTEN;
-	chan->mode = L2CAP_MODE_BASIC;
+	WRITE_ONCE(chan->mode, L2CAP_MODE_BASIC);
 	chan->imtu = L2CAP_DEFAULT_MTU;
 	chan->ops = &smp_root_chan_ops;
 
