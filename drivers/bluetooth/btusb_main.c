@@ -3159,10 +3159,10 @@ static int btusb_send_frame_mtk(struct hci_dev *hdev, struct sk_buff *skb)
 	}
 }
 
-static inline bool platform_is_ryzen(void)
+static inline bool platform_has_wakeup_quirk(void)
 {
 #ifdef CONFIG_X86
-	return boot_cpu_has(X86_FEATURE_ZEN);
+	return boot_cpu_has(X86_FEATURE_ZEN) || boot_cpu_has(X86_FEATURE_HYGON);
 #else
 	return false;
 #endif
@@ -3208,8 +3208,8 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
 		 *
 		 * Their popularity on other platforms is unclear. While there
 		 * is still a chance that the quirk may exist on other
-		 * platforms, be cautious and only apply the quirk to direct
-		 * children of Ryzen platforms's root hubs for the time being.
+		 * platforms, limit the quirk to devices attached directly to a
+		 * root hub on AMD Zen or Hygon systems.
 		 *
 		 * In most cases the root hub is on the SoC or PCH, which needs
 		 * the quirk. Unfortunately, this can't distinguish root hubs on
@@ -3222,7 +3222,7 @@ static int btusb_mtk_setup(struct hci_dev *hdev)
 		 * Theoretically, we could retrieve the root hub's PCI vendor ID
 		 * with some hierarchy magic, but that's too intrusive...
 		 */
-		if (platform_is_ryzen() && is_direct_child_of_root_hub(data->udev))
+		if (platform_has_wakeup_quirk() && is_direct_child_of_root_hub(data->udev))
 			set_bit(BTUSB_WAKEUP_BROKEN, &data->flags);
 		break;
 	case 0x7663:
