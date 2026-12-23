@@ -1479,7 +1479,10 @@ static void hci_le_conn_failed(struct hci_conn *conn, u8 status)
 {
 	struct hci_dev *hdev = conn->hdev;
 
-	hci_connect_le_scan_cleanup(conn, status);
+	if (test_bit(HCI_CONN_MGMT_CONNECTED, conn->flags))
+		mgmt_connect_failed(hdev, conn, status);
+	else
+		hci_connect_le_scan_cleanup(conn, status);
 
 	/* Enable advertising in case this was a failed connection
 	 * attempt as a peripheral.
