@@ -2126,6 +2126,66 @@ fail:
 	return err;
 }
 
+/* Start Periodic Advertising with Responses on an instance of the caller:
+ * as hci_start_per_adv_sync() starts periodic advertising, with LE Set
+ * Periodic Advertising Parameters [v2], which gets its handle here, and
+ * without periodic advertising data: the subevents of the train get theirs
+ * with hci_set_per_adv_subevent_data_sync().
+ */
+int hci_start_pawr_sync(struct hci_dev *hdev, u8 instance,
+			struct hci_cp_le_set_per_adv_params_v2 *cp)
+{
+	int err;
+
+	err = hci_start_ext_adv_sync(hdev, instance);
+	if (err)
+		return err;
+
+	cp->handle = hci_adv_instance_handle(hdev, instance);
+
+	err = __hci_cmd_sync_status(hdev, HCI_OP_LE_SET_PER_ADV_PARAMS_V2,
+				    sizeof(*cp), cp, HCI_CMD_TIMEOUT);
+	if (err)
+		return err;
+
+	return hci_enable_per_advertising_sync(hdev, instance);
+}
+
+/* The answer to LE Periodic Advertising Subevent Data Request: the data of
+ * num_subevents subevents of the train of an instance, as entries of struct
+ * hci_le_per_adv_subevent_data, len octets in all.
+ */
+int hci_set_per_adv_subevent_data_sync(struct hci_dev *hdev, u8 instance,
+				       u8 num_subevents, const void *subevents,
+				       u8 len)
+{
+	DEFINE_RAW_FLEX(struct hci_cp_le_set_per_adv_subevent_data, cp,
+			subevents, HCI_MAX_PER_ADV_SUBEVENT_DATA_LEN);
+	struct adv_info *adv;
+
+	if (len > HCI_MAX_PER_ADV_SUBEVENT_DATA_LEN)
+		return -EINVAL;
+
+	hci_dev_lock(hdev);
+
+	adv = hci_find_adv_instance(hdev, instance);
+	if (adv)
+		cp->handle = adv->handle;
+
+	hci_dev_unlock(hdev);
+
+	/* The train has ended since the data was queued */
+	if (!adv)
+		return 0;
+
+	cp->num_subevents = num_subevents;
+	memcpy(cp->subevents, subevents, len);
+
+	return __hci_cmd_sync_status(hdev, HCI_OP_LE_SET_PER_ADV_SUBEVENT_DATA,
+				     struct_size(cp, subevents, len), cp,
+				     HCI_CMD_TIMEOUT);
+}
+
 static int hci_start_adv_sync(struct hci_dev *hdev, u8 instance)
 {
 	int err;
@@ -5053,6 +5113,12 @@ static int hci_le_set_event_mask_sync(struct hci_dev *hdev)
 
 	if (ll_ext_feature_capable(hdev))
 		events[5] |= BIT(2);
+
+	/* Sent for the train of a PA socket which has subevents */
+	if (pawr_adv_capable(hdev)) {
+		events[4] |= 0x40;	/* LE PA Subevent Data Request */
+		events[4] |= 0x80;	/* LE PA Response Report */
+	}
 
 	if (le_cs_capable(hdev)) {
 		/* Channel Sounding events */
