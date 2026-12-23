@@ -199,6 +199,7 @@ struct smp_csrk {
 struct smp_ltk {
 	struct list_head list;
 	struct rcu_head rcu;
+	struct kref ref;
 	bdaddr_t bdaddr;
 	u8 bdaddr_type;
 	u8 authenticated;
@@ -578,7 +579,11 @@ struct hci_dev {
 	/* Serializes the writers of link_keys, see hci_add_link_key() */
 	struct mutex		link_keys_lock;
 	struct list_head	long_term_keys;
+	/* Serializes the writers of long_term_keys, see hci_add_ltk() */
+	struct mutex		ltks_lock;
 	struct list_head	identity_resolving_keys;
+	/* Serializes the writers of identity_resolving_keys, see hci_add_irk() */
+	struct mutex		irks_lock;
 	struct mutex		remote_oob_lock;
 	struct list_head	remote_oob_data;
 	struct list_head	le_accept_list;
@@ -1864,6 +1869,8 @@ static inline void *hci_get_priv(struct hci_dev *hdev)
 }
 
 struct hci_dev *hci_dev_get(int index);
+int hci_dev_srcu_read_lock(struct hci_dev *hdev, int *srcu_index);
+void hci_dev_srcu_read_unlock(struct hci_dev *hdev, int srcu_index);
 struct hci_dev *hci_get_route(bdaddr_t *dst, bdaddr_t *src, u8 src_type);
 
 struct hci_dev *hci_alloc_dev_priv(int sizeof_priv);
@@ -1971,25 +1978,34 @@ struct link_key *__hci_add_link_key(struct hci_dev *hdev, struct hci_conn *conn,
 				    bdaddr_t *bdaddr, u8 *val, u8 type,
 				    u8 pin_len, bool *persistent);
 void hci_del_link_key(struct hci_dev *hdev, struct link_key *key);
-u8 *hci_conn_key_enc_size(struct hci_conn *conn);
+u8 hci_conn_key_enc_size(struct hci_conn *conn);
+bool hci_conn_update_key_enc_size(struct hci_conn *conn, u8 enc_size);
 struct link_key *hci_find_link_key(struct hci_dev *hdev, bdaddr_t *bdaddr);
 struct link_key *hci_add_link_key(struct hci_dev *hdev, struct hci_conn *conn,
 				  bdaddr_t *bdaddr, u8 *val, u8 type,
 				  u8 pin_len, bool *persistent);
-struct smp_ltk *hci_add_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr,
-			    u8 addr_type, u8 type, u8 authenticated,
-			    u8 tk[16], u8 enc_size, __le16 ediv, __le64 rand);
+void hci_add_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr,
+		 u8 addr_type, u8 type, u8 authenticated,
+		 u8 tk[16], u8 enc_size, __le16 ediv, __le64 rand);
+struct smp_ltk *hci_add_ltk_ref(struct hci_dev *hdev, bdaddr_t *bdaddr,
+				u8 addr_type, u8 type, u8 authenticated,
+				u8 tk[16], u8 enc_size, __le16 ediv,
+				__le64 rand);
 struct smp_ltk *hci_find_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr,
 			     u8 addr_type, u8 role);
 int hci_remove_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 bdaddr_type);
+void hci_del_ltk(struct hci_dev *hdev, struct smp_ltk *ltk);
+void hci_ltk_put(struct smp_ltk *ltk);
 void hci_smp_ltks_clear(struct hci_dev *hdev);
 int hci_remove_link_key(struct hci_dev *hdev, bdaddr_t *bdaddr);
 
 struct smp_irk *hci_find_irk_by_rpa(struct hci_dev *hdev, bdaddr_t *rpa);
 struct smp_irk *hci_find_irk_by_addr(struct hci_dev *hdev, bdaddr_t *bdaddr,
 				     u8 addr_type);
-struct smp_irk *hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
-			    u8 addr_type, u8 val[16], bdaddr_t *rpa);
+struct smp_irk *__hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
+			      u8 addr_type, u8 val[16], bdaddr_t *rpa);
+void hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
+		 u8 addr_type, u8 val[16], bdaddr_t *rpa);
 void hci_remove_irk(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 addr_type);
 bool hci_is_blocked_key(struct hci_dev *hdev, u8 type, u8 val[16]);
 void hci_blocked_keys_clear(struct hci_dev *hdev);

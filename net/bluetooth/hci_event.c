@@ -732,17 +732,15 @@ static u8 hci_conn_enc_key_size_set(struct hci_dev *hdev, struct hci_conn *conn,
 		if (conn->sec_level > BT_SECURITY_LOW)
 			conn->sec_level = BT_SECURITY_LOW;
 	} else {
-		u8 *key_enc_size = hci_conn_key_enc_size(conn);
-
 		conn->enc_key_size = key_size;
 		status = 0;
 
 		/* Attempt to check if the key size is too small or if it has
 		 * been downgraded from the last time it was stored as part of
-		 * the link_key.
+		 * the link_key, and update the stored size atomically.
 		 */
 		if (conn->enc_key_size < hdev->min_enc_key_size ||
-		    (key_enc_size && conn->enc_key_size < *key_enc_size)) {
+		    !hci_conn_update_key_enc_size(conn, conn->enc_key_size)) {
 			/* As slave role, the conn->state has been set to
 			 * BT_CONNECTED and l2cap conn req might not be received
 			 * yet, at this moment the l2cap layer almost does
@@ -774,10 +772,6 @@ static u8 hci_conn_enc_key_size_set(struct hci_dev *hdev, struct hci_conn *conn,
 			if (conn->pending_sec_level > conn->sec_level)
 				conn->sec_level = conn->pending_sec_level;
 		}
-
-		/* Update the key encryption size with the connection one */
-		if (key_enc_size && *key_enc_size != conn->enc_key_size)
-			*key_enc_size = conn->enc_key_size;
 	}
 
 	/* mgmt_security_level_changed() only reports the change for
@@ -3269,7 +3263,7 @@ static void hci_inquiry_result_evt(struct hci_dev *hdev, void *edata,
 static int hci_read_enc_key_size(struct hci_dev *hdev, struct hci_conn *conn)
 {
 	struct hci_cp_read_enc_key_size cp;
-	u8 *key_enc_size = hci_conn_key_enc_size(conn);
+	u8 key_enc_size = hci_conn_key_enc_size(conn);
 	int err;
 
 	if (!read_key_size_capable(hdev)) {
@@ -3287,8 +3281,8 @@ static int hci_read_enc_key_size(struct hci_dev *hdev, struct hci_conn *conn)
 	 * l2cap_check_enc_key_size don't fail while waiting for
 	 * HCI_OP_READ_ENC_KEY_SIZE response.
 	 */
-	if (key_enc_size && *key_enc_size)
-		conn->enc_key_size = *key_enc_size;
+	if (key_enc_size)
+		conn->enc_key_size = key_enc_size;
 	else
 		conn->enc_key_size = hdev->min_enc_key_size;
 
@@ -6895,6 +6889,7 @@ static struct hci_conn *check_pending_le_conn(struct hci_dev *hdev,
 {
 	struct hci_conn *conn;
 	struct hci_conn_params *params;
+	bool existing;
 
 	/* If the event is not connectable don't proceed further */
 	if (adv_type != LE_ADV_IND && adv_type != LE_ADV_DIRECT_IND)
@@ -6918,7 +6913,7 @@ static struct hci_conn *check_pending_le_conn(struct hci_dev *hdev,
 	 */
 	params = hci_pend_le_action_lookup(&hdev->pend_le_conns, addr,
 					   addr_type);
-	if (!params)
+	if (!params || params->conn)
 		return NULL;
 
 	if (!params->explicit_connect) {
@@ -6944,21 +6939,21 @@ static struct hci_conn *check_pending_le_conn(struct hci_dev *hdev,
 		}
 	}
 
+	existing = !!hci_conn_hash_lookup_le(hdev, addr, addr_type);
+
 	conn = hci_connect_le(hdev, addr, addr_type, addr_resolved,
 			      BT_SECURITY_LOW, hdev->def_le_autoconnect_timeout,
 			      HCI_ROLE_MASTER, phy, sec_phy);
 	if (!IS_ERR(conn)) {
-		/* If HCI_AUTO_CONN_EXPLICIT is set, conn is already owned
-		 * by higher layer that tried to connect, if no then
-		 * store the pointer since we don't really have any
-		 * other owner of the object besides the params that
-		 * triggered it. This way we can abort the connection if
-		 * the parameters get removed and keep the reference
-		 * count consistent once the connection is established.
+		/* If an existing connection was reused for an explicit
+		 * connect, the higher layer already owns a reference;
+		 * otherwise params->conn takes ownership of the reference
+		 * returned by hci_connect_le().
 		 */
-
-		if (!params->explicit_connect)
+		if (!existing || !params->explicit_connect)
 			params->conn = hci_conn_get(conn);
+		else
+			hci_conn_drop(conn);
 
 		return conn;
 	}
@@ -7565,18 +7560,26 @@ static void hci_le_ltk_request_evt(struct hci_dev *hdev, void *data,
 	if (conn == NULL)
 		goto not_found;
 
+	mutex_lock(&hdev->ltks_lock);
+
 	ltk = hci_find_ltk(hdev, &conn->dst, conn->dst_type, conn->role);
-	if (!ltk)
+	if (!ltk) {
+		mutex_unlock(&hdev->ltks_lock);
 		goto not_found;
+	}
 
 	if (smp_ltk_is_sc(ltk)) {
 		/* With SC both EDiv and Rand are set to zero */
-		if (ev->ediv || ev->rand)
+		if (ev->ediv || ev->rand) {
+			mutex_unlock(&hdev->ltks_lock);
 			goto not_found;
+		}
 	} else {
 		/* For non-SC keys check that EDiv and Rand match */
-		if (ev->ediv != ltk->ediv || ev->rand != ltk->rand)
+		if (ev->ediv != ltk->ediv || ev->rand != ltk->rand) {
+			mutex_unlock(&hdev->ltks_lock);
 			goto not_found;
+		}
 	}
 
 	memcpy(cp.ltk, ltk->val, ltk->enc_size);
@@ -7587,8 +7590,6 @@ static void hci_le_ltk_request_evt(struct hci_dev *hdev, void *data,
 
 	conn->enc_key_size = ltk->enc_size;
 
-	hci_send_cmd(hdev, HCI_OP_LE_LTK_REPLY, sizeof(cp), &cp);
-
 	/* Ref. Bluetooth Core SPEC pages 1975 and 2004. STK is a
 	 * temporary key used to encrypt a connection following
 	 * pairing. It is used during the Encrypted Session Setup to
@@ -7598,10 +7599,14 @@ static void hci_le_ltk_request_evt(struct hci_dev *hdev, void *data,
 	if (ltk->type == SMP_STK) {
 		set_bit(HCI_CONN_STK_ENCRYPT, conn->flags);
 		list_del_rcu(&ltk->list);
-		kfree_rcu(ltk, rcu);
+		hci_ltk_put(ltk);
 	} else {
 		clear_bit(HCI_CONN_STK_ENCRYPT, conn->flags);
 	}
+
+	mutex_unlock(&hdev->ltks_lock);
+
+	hci_send_cmd(hdev, HCI_OP_LE_LTK_REPLY, sizeof(cp), &cp);
 
 	hci_dev_unlock(hdev);
 

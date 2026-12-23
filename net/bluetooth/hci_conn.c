@@ -1479,7 +1479,10 @@ static void hci_le_conn_failed(struct hci_conn *conn, u8 status)
 {
 	struct hci_dev *hdev = conn->hdev;
 
-	hci_connect_le_scan_cleanup(conn, status);
+	if (test_bit(HCI_CONN_MGMT_CONNECTED, conn->flags))
+		mgmt_connect_failed(hdev, conn, status);
+	else
+		hci_connect_le_scan_cleanup(conn, status);
 
 	/* Enable advertising in case this was a failed connection
 	 * attempt as a peripheral.
@@ -1610,9 +1613,10 @@ struct hci_conn *hci_connect_le(struct hci_dev *hdev, bdaddr_t *dst,
 		conn = hci_conn_add_unset(hdev, LE_LINK, dst, dst_type, role);
 		if (IS_ERR(conn))
 			return conn;
-		hci_conn_hold(conn);
 		conn->pending_sec_level = sec_level;
 	}
+
+	hci_conn_hold(conn);
 
 	/* Do not report the security level here: conn->dst may still hold
 	 * the peer's RPA instead of its identity address, and the connection
@@ -3524,28 +3528,67 @@ void hci_conn_tx_dequeue(struct hci_conn *conn)
 	kfree_skb(skb);
 }
 
-u8 *hci_conn_key_enc_size(struct hci_conn *conn)
+u8 hci_conn_key_enc_size(struct hci_conn *conn)
 {
 	if (conn->type == ACL_LINK) {
 		struct link_key *key;
+		u8 pin_len;
 
+		rcu_read_lock();
 		key = hci_find_link_key(conn->hdev, &conn->dst);
-		if (!key)
-			return NULL;
+		pin_len = key ? READ_ONCE(key->pin_len) : 0;
+		rcu_read_unlock();
 
-		return &key->pin_len;
+		return pin_len;
+	} else if (conn->type == LE_LINK) {
+		struct smp_ltk *ltk;
+		u8 enc_size;
+
+		rcu_read_lock();
+		ltk = hci_find_ltk(conn->hdev, &conn->dst, conn->dst_type,
+				   conn->role);
+		enc_size = ltk ? READ_ONCE(ltk->enc_size) : 0;
+		rcu_read_unlock();
+
+		return enc_size;
+	}
+
+	return 0;
+}
+
+bool hci_conn_update_key_enc_size(struct hci_conn *conn, u8 enc_size)
+{
+	struct hci_dev *hdev = conn->hdev;
+	bool valid = true;
+
+	if (conn->type == ACL_LINK) {
+		struct link_key *key;
+
+		mutex_lock(&hdev->link_keys_lock);
+		key = hci_find_link_key(hdev, &conn->dst);
+		if (key) {
+			if (enc_size < key->pin_len)
+				valid = false;
+			else if (key->pin_len != enc_size)
+				WRITE_ONCE(key->pin_len, enc_size);
+		}
+		mutex_unlock(&hdev->link_keys_lock);
 	} else if (conn->type == LE_LINK) {
 		struct smp_ltk *ltk;
 
-		ltk = hci_find_ltk(conn->hdev, &conn->dst, conn->dst_type,
+		mutex_lock(&hdev->ltks_lock);
+		ltk = hci_find_ltk(hdev, &conn->dst, conn->dst_type,
 				   conn->role);
-		if (!ltk)
-			return NULL;
-
-		return &ltk->enc_size;
+		if (ltk) {
+			if (enc_size < ltk->enc_size)
+				valid = false;
+			else if (ltk->enc_size != enc_size)
+				WRITE_ONCE(ltk->enc_size, enc_size);
+		}
+		mutex_unlock(&hdev->ltks_lock);
 	}
 
-	return NULL;
+	return valid;
 }
 
 int hci_ethtool_ts_info(unsigned int index, int sk_proto,

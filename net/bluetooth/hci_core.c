@@ -102,6 +102,34 @@ static void hci_dev_put_srcu(struct hci_dev *hdev, int srcu_index)
 	hci_dev_put(hdev);
 }
 
+/* Acquire the SRCU read lock for an already-pinned hdev if it is still
+ * registered in hci_dev_list, without taking or dropping a device reference.
+ */
+int hci_dev_srcu_read_lock(struct hci_dev *hdev, int *srcu_index)
+	__context_unsafe(/* conditional locking vs return */)
+{
+	struct hci_dev *d;
+	int err = -ENODEV;
+
+	read_lock(&hci_dev_list_lock);
+	list_for_each_entry(d, &hci_dev_list, list) {
+		if (d == hdev) {
+			*srcu_index = srcu_read_lock(&hdev->srcu);
+			err = 0;
+			break;
+		}
+	}
+	read_unlock(&hci_dev_list_lock);
+
+	return err;
+}
+
+void hci_dev_srcu_read_unlock(struct hci_dev *hdev, int srcu_index)
+	__context_unsafe(/* conditional locking vs return */)
+{
+	srcu_read_unlock(&hdev->srcu, srcu_index);
+}
+
 /* ---- Inquiry support ---- */
 
 bool hci_discovery_active(struct hci_dev *hdev)
@@ -1122,24 +1150,53 @@ void hci_link_keys_clear(struct hci_dev *hdev)
 	mutex_unlock(&hdev->link_keys_lock);
 }
 
+static void hci_ltk_rcu_free(struct rcu_head *rcu)
+{
+	struct smp_ltk *ltk = container_of(rcu, struct smp_ltk, rcu);
+
+	kfree_sensitive(ltk);
+}
+
+static void hci_ltk_release(struct kref *ref)
+{
+	struct smp_ltk *ltk = container_of(ref, struct smp_ltk, ref);
+
+	call_rcu(&ltk->rcu, hci_ltk_rcu_free);
+}
+
+/* Drop a kref reference obtained from hci_add_ltk_ref() or list ownership. */
+void hci_ltk_put(struct smp_ltk *ltk)
+{
+	if (ltk)
+		kref_put(&ltk->ref, hci_ltk_release);
+}
+
 void hci_smp_ltks_clear(struct hci_dev *hdev)
 {
 	struct smp_ltk *k, *tmp;
 
+	mutex_lock(&hdev->ltks_lock);
+
 	list_for_each_entry_safe(k, tmp, &hdev->long_term_keys, list) {
 		list_del_rcu(&k->list);
-		kfree_rcu(k, rcu);
+		hci_ltk_put(k);
 	}
+
+	mutex_unlock(&hdev->ltks_lock);
 }
 
 void hci_smp_irks_clear(struct hci_dev *hdev)
 {
 	struct smp_irk *k, *tmp;
 
+	mutex_lock(&hdev->irks_lock);
+
 	list_for_each_entry_safe(k, tmp, &hdev->identity_resolving_keys, list) {
 		list_del_rcu(&k->list);
 		kfree_rcu(k, rcu);
 	}
+
+	mutex_unlock(&hdev->irks_lock);
 }
 
 void hci_blocked_keys_clear(struct hci_dev *hdev)
@@ -1408,21 +1465,21 @@ struct link_key *hci_add_link_key(struct hci_dev *hdev, struct hci_conn *conn,
 	return key;
 }
 
-struct smp_ltk *hci_add_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr,
-			    u8 addr_type, u8 type, u8 authenticated,
-			    u8 tk[16], u8 enc_size, __le16 ediv, __le64 rand)
+static struct smp_ltk *__hci_add_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr,
+				     u8 addr_type, u8 type, u8 authenticated,
+				     u8 tk[16], u8 enc_size, __le16 ediv,
+				     __le64 rand, bool hold)
 {
 	struct smp_ltk *key, *old_key;
 	u8 role = ltk_role(type);
 
-	old_key = hci_find_ltk(hdev, bdaddr, addr_type, role);
-	if (old_key)
-		key = old_key;
-	else {
-		key = kzalloc_obj(*key);
-		if (!key)
-			return NULL;
-	}
+	key = kzalloc_obj(*key);
+	if (!key)
+		return NULL;
+
+	kref_init(&key->ref);
+	if (hold)
+		kref_get(&key->ref);
 
 	bacpy(&key->bdaddr, bdaddr);
 	key->bdaddr_type = addr_type;
@@ -1433,16 +1490,53 @@ struct smp_ltk *hci_add_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr,
 	key->enc_size = enc_size;
 	key->type = type;
 
-	if (!old_key)
+	mutex_lock(&hdev->ltks_lock);
+
+	old_key = hci_find_ltk(hdev, bdaddr, addr_type, role);
+	if (old_key) {
+		list_replace_rcu(&old_key->list, &key->list);
+		hci_ltk_put(old_key);
+	} else {
 		list_add_rcu(&key->list, &hdev->long_term_keys);
+	}
+
+	mutex_unlock(&hdev->ltks_lock);
 
 	return key;
 }
 
-struct smp_irk *hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
-			    u8 addr_type, u8 val[16], bdaddr_t *rpa)
+/* Writers of hdev->long_term_keys are serialised with hdev->ltks_lock so the
+ * list can be modified without hdev->lock (e.g. from SMP, where hdev->lock
+ * cannot be taken after the l2cap channel lock).  Entries are reference
+ * counted via kref and zeroed via call_rcu()/kfree_sensitive() on final release.
+ */
+void hci_add_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr,
+		 u8 addr_type, u8 type, u8 authenticated,
+		 u8 tk[16], u8 enc_size, __le16 ediv, __le64 rand)
+{
+	__hci_add_ltk(hdev, bdaddr, addr_type, type, authenticated,
+		      tk, enc_size, ediv, rand, false);
+}
+
+/* Add an LTK and return a pointer with an extra kref reference that the caller
+ * must release with hci_ltk_put().
+ */
+struct smp_ltk *hci_add_ltk_ref(struct hci_dev *hdev, bdaddr_t *bdaddr,
+				u8 addr_type, u8 type, u8 authenticated,
+				u8 tk[16], u8 enc_size, __le16 ediv,
+				__le64 rand)
+{
+	return __hci_add_ltk(hdev, bdaddr, addr_type, type, authenticated,
+			     tk, enc_size, ediv, rand, true);
+}
+
+/* This function requires the caller holds hdev->irks_lock */
+struct smp_irk *__hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
+			      u8 addr_type, u8 val[16], bdaddr_t *rpa)
 {
 	struct smp_irk *irk, *old_irk;
+
+	lockdep_assert_held(&hdev->irks_lock);
 
 	old_irk = hci_find_irk_by_addr(hdev, bdaddr, addr_type);
 	irk = old_irk;
@@ -1453,7 +1547,6 @@ struct smp_irk *hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
 
 		bacpy(&irk->bdaddr, bdaddr);
 		irk->addr_type = addr_type;
-
 	}
 
 	memcpy(irk->val, val, 16);
@@ -1463,6 +1556,21 @@ struct smp_irk *hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
 		list_add_rcu(&irk->list, &hdev->identity_resolving_keys);
 
 	return irk;
+}
+
+/* The writers of hdev->identity_resolving_keys are serialized with
+ * hdev->irks_lock so the list can be modified without hdev->lock (e.g. from
+ * SMP, where it can't be taken after the l2cap channel lock).  Callers that
+ * need to access the added entry must use __hci_add_irk() while holding
+ * hdev->irks_lock.  Updating an existing entry in place ensures removals
+ * only ever happen under hdev->lock.
+ */
+void hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
+		 u8 addr_type, u8 val[16], bdaddr_t *rpa)
+{
+	mutex_lock(&hdev->irks_lock);
+	__hci_add_irk(hdev, bdaddr, addr_type, val, rpa);
+	mutex_unlock(&hdev->irks_lock);
 }
 
 int hci_remove_link_key(struct hci_dev *hdev, bdaddr_t *bdaddr)
@@ -1512,6 +1620,8 @@ int hci_remove_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 bdaddr_type)
 	struct smp_ltk *k, *tmp;
 	int removed = 0;
 
+	mutex_lock(&hdev->ltks_lock);
+
 	list_for_each_entry_safe(k, tmp, &hdev->long_term_keys, list) {
 		if (bacmp(bdaddr, &k->bdaddr) || k->bdaddr_type != bdaddr_type)
 			continue;
@@ -1519,16 +1629,41 @@ int hci_remove_ltk(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 bdaddr_type)
 		BT_DBG("%s removing %pMR", hdev->name, bdaddr);
 
 		list_del_rcu(&k->list);
-		kfree_rcu(k, rcu);
+		hci_ltk_put(k);
 		removed++;
 	}
 
+	mutex_unlock(&hdev->ltks_lock);
+
 	return removed ? 0 : -ENOENT;
+}
+
+/* Remove a specific LTK from hdev->long_term_keys if it is still linked.
+ * Callers holding their own kref from hci_add_ltk_ref() must still call
+ * hci_ltk_put().
+ */
+void hci_del_ltk(struct hci_dev *hdev, struct smp_ltk *ltk)
+{
+	struct smp_ltk *k;
+
+	mutex_lock(&hdev->ltks_lock);
+
+	list_for_each_entry(k, &hdev->long_term_keys, list) {
+		if (k == ltk) {
+			list_del_rcu(&ltk->list);
+			hci_ltk_put(ltk);
+			break;
+		}
+	}
+
+	mutex_unlock(&hdev->ltks_lock);
 }
 
 void hci_remove_irk(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 addr_type)
 {
 	struct smp_irk *k, *tmp;
+
+	mutex_lock(&hdev->irks_lock);
 
 	list_for_each_entry_safe(k, tmp, &hdev->identity_resolving_keys, list) {
 		if (bacmp(bdaddr, &k->bdaddr) || k->addr_type != addr_type)
@@ -1539,6 +1674,8 @@ void hci_remove_irk(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 addr_type)
 		list_del_rcu(&k->list);
 		kfree_rcu(k, rcu);
 	}
+
+	mutex_unlock(&hdev->irks_lock);
 }
 
 bool hci_bdaddr_is_paired(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 type)
@@ -2673,6 +2810,8 @@ struct hci_dev *hci_alloc_dev_priv(int sizeof_priv)
 
 	mutex_init(&hdev->lock);
 	mutex_init(&hdev->link_keys_lock);
+	mutex_init(&hdev->ltks_lock);
+	mutex_init(&hdev->irks_lock);
 	mutex_init(&hdev->req_lock);
 	mutex_init(&hdev->mgmt_pending_lock);
 	mutex_init(&hdev->remote_oob_lock);

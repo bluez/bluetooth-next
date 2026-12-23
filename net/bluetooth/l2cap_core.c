@@ -562,7 +562,7 @@ void l2cap_chan_set_defaults(struct l2cap_chan *chan, struct l2cap_chan *pchan)
 		chan->chan_type = pchan->chan_type;
 		chan->imtu = pchan->imtu;
 		chan->omtu = pchan->omtu;
-		chan->mode = pchan->mode;
+		WRITE_ONCE(chan->mode, pchan->mode);
 		chan->fcs = pchan->fcs;
 		chan->max_tx = pchan->max_tx;
 		chan->tx_win = pchan->tx_win;
@@ -878,7 +878,7 @@ static void l2cap_chan_connect_reject(struct l2cap_chan *chan)
  */
 bool l2cap_chan_ecred_rsp_pending(struct l2cap_chan *chan)
 {
-	return chan->mode == L2CAP_MODE_EXT_FLOWCTL &&
+	return READ_ONCE(chan->mode) == L2CAP_MODE_EXT_FLOWCTL &&
 	       test_bit(FLAG_DEFER_SETUP, &chan->flags) &&
 	       !test_bit(FLAG_ECRED_CONN_REQ_SENT, &chan->flags);
 }
@@ -1488,7 +1488,8 @@ static void l2cap_ecred_defer_connect(struct l2cap_chan *chan, void *data)
 
 	/* Only add deferred channels with the same PID/PSM */
 	if (conn->pid != pid || chan->psm != conn->chan->psm || chan->ident ||
-	    chan->mode != L2CAP_MODE_EXT_FLOWCTL || chan->state != BT_CONNECT)
+	    READ_ONCE(chan->mode) != L2CAP_MODE_EXT_FLOWCTL ||
+	    chan->state != BT_CONNECT)
 		return;
 
 	/* Leave out the channels the link doesn't meet the security level of,
@@ -3582,7 +3583,8 @@ static int l2cap_build_conf_req(struct l2cap_chan *chan, void *data, size_t data
 
 		fallthrough;
 	default:
-		chan->mode = l2cap_select_mode(rfc.mode, chan->conn->feat_mask);
+		WRITE_ONCE(chan->mode,
+			   l2cap_select_mode(rfc.mode, chan->conn->feat_mask));
 		break;
 	}
 
@@ -3770,8 +3772,9 @@ static int l2cap_parse_conf_req(struct l2cap_chan *chan, void *data, size_t data
 	case L2CAP_MODE_STREAMING:
 	case L2CAP_MODE_ERTM:
 		if (!test_bit(CONF_STATE2_DEVICE, &chan->conf_state)) {
-			chan->mode = l2cap_select_mode(rfc.mode,
-						       chan->conn->feat_mask);
+			WRITE_ONCE(chan->mode,
+				   l2cap_select_mode(rfc.mode,
+						     chan->conn->feat_mask));
 			break;
 		}
 
@@ -4035,7 +4038,7 @@ static int l2cap_parse_conf_rsp(struct l2cap_chan *chan, void *rsp, int len,
 	    (chan->mode == L2CAP_MODE_BASIC || chan->state == BT_CONNECTED))
 		return -ECONNREFUSED;
 
-	chan->mode = rfc.mode;
+	WRITE_ONCE(chan->mode, rfc.mode);
 
 	if (*result == L2CAP_CONF_SUCCESS || *result == L2CAP_CONF_PENDING) {
 		switch (rfc.mode) {
@@ -4144,7 +4147,7 @@ static void l2cap_ecred_list_pending(struct l2cap_chan *chan, void *data)
 	/* The idents are not unique among the channels of the connection, so
 	 * only count the ones l2cap_ecred_rsp_defer() responds to.
 	 */
-	if (chan->mode != L2CAP_MODE_EXT_FLOWCTL ||
+	if (READ_ONCE(chan->mode) != L2CAP_MODE_EXT_FLOWCTL ||
 	    test_bit(FLAG_ECRED_CONN_REQ_SENT, &chan->flags) ||
 	    !test_bit(FLAG_DEFER_SETUP, &chan->flags))
 		return;
@@ -4202,7 +4205,7 @@ static void l2cap_ecred_rsp_defer(struct l2cap_chan *chan, void *data)
 		container_of(&rsp->pdu.rsp, struct l2cap_ecred_conn_rsp, hdr);
 	bool locked;
 
-	if (chan->mode != L2CAP_MODE_EXT_FLOWCTL)
+	if (READ_ONCE(chan->mode) != L2CAP_MODE_EXT_FLOWCTL)
 		return;
 
 	/* Check if channel for outgoing connection or if it wasn't deferred
@@ -5549,7 +5552,7 @@ static int l2cap_le_connect_req(struct l2cap_conn *conn,
 
 	__set_chan_timer(chan, chan->ops->get_sndtimeo(chan));
 
-	chan->mode = L2CAP_MODE_LE_FLOWCTL;
+	WRITE_ONCE(chan->mode, L2CAP_MODE_LE_FLOWCTL);
 
 	if (test_bit(FLAG_DEFER_SETUP, &chan->flags)) {
 		chan->ident = cmd->ident;
@@ -5833,7 +5836,7 @@ static inline int l2cap_ecred_conn_req(struct l2cap_conn *conn,
 
 		__set_chan_timer(chan, chan->ops->get_sndtimeo(chan));
 
-		chan->mode = L2CAP_MODE_EXT_FLOWCTL;
+		WRITE_ONCE(chan->mode, L2CAP_MODE_EXT_FLOWCTL);
 
 		if (test_bit(FLAG_DEFER_SETUP, &chan->flags)) {
 			chan->ident = cmd->ident;
@@ -5893,7 +5896,7 @@ static inline int l2cap_ecred_conn_rsp(struct l2cap_conn *conn,
 		u16 dcid;
 
 		if (chan->state != BT_CONNECT ||
-		    chan->mode != L2CAP_MODE_EXT_FLOWCTL ||
+		    READ_ONCE(chan->mode) != L2CAP_MODE_EXT_FLOWCTL ||
 		    !test_bit(FLAG_ECRED_CONN_REQ_SENT, &chan->flags) ||
 		    chan->ident != cmd->ident)
 			continue;
@@ -5934,7 +5937,7 @@ static inline int l2cap_ecred_conn_rsp(struct l2cap_conn *conn,
 			 * valid for that mode and shouldn't disconnect a dcid
 			 * in other modes.
 			 */
-			if (orig->mode == L2CAP_MODE_EXT_FLOWCTL) {
+			if (READ_ONCE(orig->mode) == L2CAP_MODE_EXT_FLOWCTL) {
 				l2cap_chan_lock(orig);
 				/* Disconnect the original channel as it may be
 				 * considered connected since dcid has already
@@ -6594,7 +6597,7 @@ void l2cap_chan_busy(struct l2cap_chan *chan, int busy)
 {
 	u8 event;
 
-	if (chan->mode != L2CAP_MODE_ERTM)
+	if (READ_ONCE(chan->mode) != L2CAP_MODE_ERTM)
 		return;
 
 	event = busy ? L2CAP_EV_LOCAL_BUSY_DETECTED : L2CAP_EV_LOCAL_BUSY_CLEAR;
@@ -7835,6 +7838,7 @@ static struct l2cap_conn *l2cap_conn_add(struct hci_conn *hcon)
 	     hci_dev_test_flag(hcon->hdev, HCI_FORCE_BREDR_SMP)))
 		conn->local_fixed_chan |= L2CAP_FC_SMP_BREDR;
 
+	spin_lock_init(&conn->smp_lock);
 	scoped_guard(mutex_init, &conn->lock) {
 		INIT_LIST_HEAD(&conn->chan_l);
 	}
@@ -7890,7 +7894,8 @@ static void l2cap_chan_by_pid(struct l2cap_chan *chan, void *data)
 
 	/* Only count deferred channels with the same PID/PSM */
 	if (d->pid != pid || chan->psm != d->chan->psm || chan->ident ||
-	    chan->mode != L2CAP_MODE_EXT_FLOWCTL || chan->state != BT_CONNECT)
+	    READ_ONCE(chan->mode) != L2CAP_MODE_EXT_FLOWCTL ||
+	    chan->state != BT_CONNECT)
 		return;
 
 	d->count++;
@@ -7904,10 +7909,11 @@ int l2cap_chan_connect(struct l2cap_chan *chan, __le16 psm, u16 cid,
 	struct hci_dev *hdev;
 	bool pending;
 	int state;
+	u8 mode;
 	int err;
 
 	BT_DBG("%pMR -> %pMR (type %u) psm 0x%4.4x mode 0x%2.2x", &chan->src,
-	       dst, dst_type, __le16_to_cpu(psm), chan->mode);
+	       dst, dst_type, __le16_to_cpu(psm), READ_ONCE(chan->mode));
 
 	hdev = hci_get_route(dst, &chan->src, chan->src_type);
 	if (!hdev)
@@ -7931,7 +7937,20 @@ int l2cap_chan_connect(struct l2cap_chan *chan, __le16 psm, u16 cid,
 		goto done;
 	}
 
-	switch (chan->mode) {
+	/* Serialize with BT_SECURITY moving an established channel to and
+	 * from BT_CONFIG while a security upgrade is pending.
+	 */
+	l2cap_chan_lock(chan);
+	state = chan->state;
+	mode = chan->mode;
+	pending = l2cap_chan_security_pending(chan);
+	l2cap_chan_unlock(chan);
+
+	if (chan->chan_type == L2CAP_CHAN_CONN_ORIENTED && psm &&
+	    bdaddr_type_is_le(dst_type) && mode != L2CAP_MODE_EXT_FLOWCTL)
+		mode = L2CAP_MODE_LE_FLOWCTL;
+
+	switch (mode) {
 	case L2CAP_MODE_BASIC:
 		break;
 	case L2CAP_MODE_LE_FLOWCTL:
@@ -7951,14 +7970,6 @@ int l2cap_chan_connect(struct l2cap_chan *chan, __le16 psm, u16 cid,
 		err = -EOPNOTSUPP;
 		goto done;
 	}
-
-	/* Serialize with BT_SECURITY moving an established channel to and
-	 * from BT_CONFIG while a security upgrade is pending.
-	 */
-	l2cap_chan_lock(chan);
-	state = chan->state;
-	pending = l2cap_chan_security_pending(chan);
-	l2cap_chan_unlock(chan);
 
 	switch (state) {
 	case BT_CONNECT:
@@ -8058,6 +8069,7 @@ int l2cap_chan_connect(struct l2cap_chan *chan, __le16 psm, u16 cid,
 	}
 
 	if ((cid && __l2cap_get_chan_by_dcid(conn, cid)) || chan->conn ||
+	    (chan->state != BT_OPEN && chan->state != BT_BOUND) ||
 	    test_bit(FLAG_DEL, &chan->flags)) {
 		hci_conn_drop(hcon);
 		err = -EBUSY;
@@ -8067,6 +8079,11 @@ int l2cap_chan_connect(struct l2cap_chan *chan, __le16 psm, u16 cid,
 	/* Update source addr of the socket */
 	bacpy(&chan->src, &hcon->src);
 	chan->src_type = bdaddr_src_type(hcon);
+
+	if (chan->chan_type == L2CAP_CHAN_CONN_ORIENTED && psm &&
+	    bdaddr_type_is_le(chan->src_type) &&
+	    chan->mode != L2CAP_MODE_EXT_FLOWCTL)
+		WRITE_ONCE(chan->mode, L2CAP_MODE_LE_FLOWCTL);
 
 	__l2cap_chan_add(conn, chan);
 
@@ -8805,7 +8822,7 @@ static int l2cap_debugfs_show(struct seq_file *f, void *p)
 			   &c->src, c->src_type, &c->dst, c->dst_type,
 			   c->state, __le16_to_cpu(c->psm),
 			   c->scid, c->dcid, c->imtu, c->omtu,
-			   c->sec_level, c->mode);
+			   c->sec_level, READ_ONCE(c->mode));
 	}
 
 	read_unlock(&chan_list_lock);
