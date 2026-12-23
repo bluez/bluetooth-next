@@ -311,12 +311,12 @@ static bool has_reboot_by_cycle_timer_read_quirk(const struct fw_ohci *ohci)
 
 #define PCI_DEVICE_ID_ASMEDIA_ASM108X	0x1080
 
-static bool detect_vt630x_with_asm1083_on_amd_ryzen_machine(const struct pci_dev *pdev)
+static bool detect_vt630x_with_asm1083_quirk(const struct pci_dev *pdev)
 {
 	const struct pci_dev *pcie_to_pci_bridge;
 
-	// Detect any type of AMD Ryzen machine.
-	if (!cpu_feature_enabled(X86_FEATURE_ZEN))
+	if (!cpu_feature_enabled(X86_FEATURE_ZEN) &&
+	    !cpu_feature_enabled(X86_FEATURE_HYGON))
 		return false;
 
 	// Detect VIA VT6306/6307/6308.
@@ -337,7 +337,10 @@ static bool detect_vt630x_with_asm1083_on_amd_ryzen_machine(const struct pci_dev
 
 #else
 #define has_reboot_by_cycle_timer_read_quirk(ohci) false
-#define detect_vt630x_with_asm1083_on_amd_ryzen_machine(pdev)	false
+static inline bool detect_vt630x_with_asm1083_quirk(const struct pci_dev *pdev)
+{
+	return false;
+}
 #endif
 
 /* In case of multiple matches in ohci_quirks[], only the first one is used. */
@@ -3742,7 +3745,7 @@ static int pci_probe(struct pci_dev *dev,
 	if (param_quirks)
 		ohci->quirks = param_quirks;
 
-	if (detect_vt630x_with_asm1083_on_amd_ryzen_machine(dev))
+	if (detect_vt630x_with_asm1083_quirk(dev))
 		ohci->quirks |= QUIRK_REBOOT_BY_CYCLE_TIMER_READ;
 
 	/*

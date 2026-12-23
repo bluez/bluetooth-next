@@ -247,7 +247,8 @@ bool acpi_device_override_status(struct acpi_device *adev, unsigned long long *s
  */
 bool force_storage_d3(void)
 {
-	if (!cpu_feature_enabled(X86_FEATURE_ZEN))
+	if (!cpu_feature_enabled(X86_FEATURE_ZEN) &&
+	    !cpu_feature_enabled(X86_FEATURE_HYGON))
 		return false;
 	return acpi_gbl_FADT.flags & ACPI_FADT_LOW_POWER_S0;
 }

@@ -6,7 +6,9 @@
  *
  * Author: Pu Wen <puwen@hygon.cn>
  */
+#include <linux/bitops.h>
 #include <linux/io.h>
+#include <linux/platform_data/x86/amd-fch.h>
 
 #include <asm/apic.h>
 #include <asm/cpu.h>
@@ -20,6 +22,8 @@
 #include <asm/resctrl.h>
 
 #include "cpu.h"
+
+#define S5_RESET_STATUS_MASK	0x176f03ff
 
 #ifdef CONFIG_NUMA
 /*
@@ -184,7 +188,7 @@ static void init_hygon(struct cpuinfo_x86 *c)
 	init_spectral_chicken(c);
 	 */
 
-	set_cpu_cap(c, X86_FEATURE_ZEN);
+	set_cpu_cap(c, X86_FEATURE_HYGON);
 	set_cpu_cap(c, X86_FEATURE_CPB);
 
 	cpu_detect_cache_sizes(c);
@@ -261,6 +265,72 @@ static void cpu_detect_tlb_hygon(struct cpuinfo_x86 *c)
 
 	tlb_lli_4m = tlb_lli_2m >> 1;
 }
+
+static const char * const s5_reset_reason_txt[] __initconst = {
+	[0]	= "ThermalTrip event occurred",
+	[1]	= "power button was pressed for 4 seconds",
+	[2]	= "shutdown event occurred",
+	[3]	= "ThermalTripFromTemp event occurred",
+	[4]	= "remote ASF power off command was received",
+	[5]	= "ShutDownFan0 event occurred",
+	[6]	= "ShutDownFan1 event occurred",
+	[7]	= "ShutDownFan2 event occurred",
+	[8]	= "ShutDownFan3 event occurred",
+	[9]	= "internal ThermalTrip event occurred",
+	[16]	= "user reset event occurred",
+	[17]	= "software issued PCI reset",
+	[18]	= "INIT event from reset control register 0xCF9",
+	[19]	= "PCI reset from reset control register 0xCF9",
+	[21]	= "ACPI power state transition occurred",
+	[22]	= "keyboard reset pin KB_RST_L was tripped",
+	[24]	= "system failed to boot before failed boot timer expired",
+	[25]	= "hardware watchdog timer expired",
+	[26]	= "remote ASF reset command was received",
+	[28]	= "HangReset event occurred",
+};
+
+static int __init print_s5_reset_status(void)
+{
+	void __iomem *addr;
+	u32 value, status;
+	int i;
+
+	if (!cpu_feature_enabled(X86_FEATURE_HYGON) ||
+	    cpu_feature_enabled(X86_FEATURE_HYPERVISOR))
+		return 0;
+
+	addr = ioremap(FCH_PM_BASE + FCH_PM_S5_RESET_STATUS, sizeof(value));
+	if (!addr)
+		return 0;
+
+	value = ioread32(addr);
+	if (value == U32_MAX) {
+		iounmap(addr);
+		return 0;
+	}
+
+	/* Write back the value read to clear the latched status bits. */
+	iowrite32(value, addr);
+	iounmap(addr);
+
+	pr_info("x86/hygon: PMx0C0 [S5/Reset Status] (S5ResetStat): 0x%08x\n",
+		value);
+
+	status = value & S5_RESET_STATUS_MASK;
+	if (!status)
+		return 0;
+
+	for (i = 0; i < ARRAY_SIZE(s5_reset_reason_txt); i++) {
+		if (!(status & BIT(i)) || !s5_reset_reason_txt[i])
+			continue;
+
+		pr_info("x86/hygon: Previous system reset reason [0x%08x]: %s\n",
+			value, s5_reset_reason_txt[i]);
+	}
+
+	return 0;
+}
+late_initcall(print_s5_reset_status);
 
 static const struct cpu_dev hygon_cpu_dev = {
 	.c_vendor	= "Hygon",
