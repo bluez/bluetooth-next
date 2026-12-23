@@ -579,6 +579,8 @@ struct hci_dev {
 	struct mutex		link_keys_lock;
 	struct list_head	long_term_keys;
 	struct list_head	identity_resolving_keys;
+	/* Serializes the writers of identity_resolving_keys, see hci_add_irk() */
+	struct mutex		irks_lock;
 	struct mutex		remote_oob_lock;
 	struct list_head	remote_oob_data;
 	struct list_head	le_accept_list;
@@ -1990,8 +1992,10 @@ int hci_remove_link_key(struct hci_dev *hdev, bdaddr_t *bdaddr);
 struct smp_irk *hci_find_irk_by_rpa(struct hci_dev *hdev, bdaddr_t *rpa);
 struct smp_irk *hci_find_irk_by_addr(struct hci_dev *hdev, bdaddr_t *bdaddr,
 				     u8 addr_type);
-struct smp_irk *hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
-			    u8 addr_type, u8 val[16], bdaddr_t *rpa);
+struct smp_irk *__hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
+			      u8 addr_type, u8 val[16], bdaddr_t *rpa);
+void hci_add_irk(struct hci_dev *hdev, bdaddr_t *bdaddr,
+		 u8 addr_type, u8 val[16], bdaddr_t *rpa);
 void hci_remove_irk(struct hci_dev *hdev, bdaddr_t *bdaddr, u8 addr_type);
 bool hci_is_blocked_key(struct hci_dev *hdev, u8 type, u8 val[16]);
 void hci_blocked_keys_clear(struct hci_dev *hdev);

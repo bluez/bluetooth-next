@@ -3301,6 +3301,9 @@ static void unpair_device_complete(struct hci_dev *hdev, void *data, int err)
 	struct mgmt_pending_cmd *cmd = data;
 	struct mgmt_cp_unpair_device *cp = cmd->param;
 
+	if (cmd->user_data)
+		hci_conn_put(cmd->user_data);
+
 	if (!err)
 		device_unpaired(hdev, &cp->addr.bdaddr, cp->addr.type, cmd->sk);
 
@@ -3316,12 +3319,16 @@ static int unpair_device_sync(struct hci_dev *hdev, void *data)
 
 	hci_dev_lock(hdev);
 
-	if (cp->addr.type == BDADDR_BREDR)
+	if (cmd->user_data) {
+		conn = hci_conn_valid(hdev, cmd->user_data) ?
+		       cmd->user_data : NULL;
+	} else if (cp->addr.type == BDADDR_BREDR) {
 		conn = hci_conn_hash_lookup_ba(hdev, ACL_LINK,
 					       &cp->addr.bdaddr);
-	else
+	} else {
 		conn = hci_conn_hash_lookup_le(hdev, &cp->addr.bdaddr,
 					       le_addr_type(cp->addr.type));
+	}
 
 	if (conn)
 		hci_conn_get(conn);
@@ -3404,7 +3411,9 @@ static int unpair_device(struct sock *sk, struct hci_dev *hdev, void *data,
 	addr_type = le_addr_type(cp->addr.type);
 
 	/* Abort any ongoing SMP pairing. Removes ltk and irk if they exist. */
-	err = smp_cancel_and_remove_pairing(hdev, &cp->addr.bdaddr, addr_type);
+	conn = NULL;
+	err = smp_cancel_and_remove_pairing(hdev, &cp->addr.bdaddr, addr_type,
+					    &conn);
 	if (err < 0) {
 		err = mgmt_cmd_complete(sk, hdev->id, MGMT_OP_UNPAIR_DEVICE,
 					MGMT_STATUS_NOT_PAIRED, &rp,
@@ -3412,12 +3421,19 @@ static int unpair_device(struct sock *sk, struct hci_dev *hdev, void *data,
 		goto unlock;
 	}
 
-	conn = hci_conn_hash_lookup_le(hdev, &cp->addr.bdaddr, addr_type);
+	if (!conn || bacmp(&conn->dst, &cp->addr.bdaddr) ||
+	    conn->dst_type != addr_type) {
+		struct hci_conn *exact;
+
+		exact = hci_conn_hash_lookup_le(hdev, &cp->addr.bdaddr,
+						addr_type);
+		if (exact)
+			conn = exact;
+	}
 	if (!conn) {
 		hci_conn_params_del(hdev, &cp->addr.bdaddr, addr_type);
 		goto done;
 	}
-
 
 	/* Defer clearing up the connection parameters until closing to
 	 * give a chance of keeping them if a repairing happens.
@@ -3425,13 +3441,16 @@ static int unpair_device(struct sock *sk, struct hci_dev *hdev, void *data,
 	set_bit(HCI_CONN_PARAM_REMOVAL_PEND, conn->flags);
 
 	/* Disable auto-connection parameters if present */
-	params = hci_conn_params_lookup(hdev, &cp->addr.bdaddr, addr_type);
+	params = hci_conn_params_lookup(hdev, &conn->dst, conn->dst_type);
 	if (params) {
 		if (params->explicit_connect)
 			params->auto_connect = HCI_AUTO_CONN_EXPLICIT;
 		else
 			params->auto_connect = HCI_AUTO_CONN_DISABLED;
 	}
+	if (bacmp(&conn->dst, &cp->addr.bdaddr) ||
+	    conn->dst_type != addr_type)
+		hci_conn_params_del(hdev, &cp->addr.bdaddr, addr_type);
 
 	/* If disconnection is not requested, then clear the connection
 	 * variable so that the link is not terminated.
@@ -3458,11 +3477,14 @@ done:
 	}
 
 	cmd->cmd_complete = addr_cmd_complete;
+	cmd->user_data = hci_conn_get(conn);
 
 	err = hci_cmd_sync_queue(hdev, unpair_device_sync, cmd,
 				 unpair_device_complete);
-	if (err < 0)
+	if (err < 0) {
+		hci_conn_put(conn);
 		mgmt_pending_free(cmd);
+	}
 
 unlock:
 	hci_dev_unlock(hdev);
@@ -4040,7 +4062,7 @@ static int cancel_pair_device(struct sock *sk, struct hci_dev *hdev, void *data,
 		hci_remove_link_key(hdev, &addr->bdaddr);
 	else
 		smp_cancel_and_remove_pairing(hdev, &addr->bdaddr,
-					      le_addr_type(addr->type));
+					      le_addr_type(addr->type), NULL);
 
 	if (conn->conn_reason == CONN_REASON_PAIR_DEVICE)
 		hci_abort_conn(conn, HCI_ERROR_REMOTE_USER_TERM);

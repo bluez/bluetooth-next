@@ -77,6 +77,7 @@ enum {
 	SMP_FLAG_REMOTE_OOB,
 	SMP_FLAG_LOCAL_OOB,
 	SMP_FLAG_CT2,
+	SMP_FLAG_REMOTE_IRK,
 };
 
 struct smp_dev {
@@ -111,7 +112,6 @@ struct smp_chan {
 	struct smp_csrk	*responder_csrk;
 	struct smp_ltk	*ltk;
 	struct smp_ltk	*responder_ltk;
-	struct smp_irk	*remote_irk;
 	u8		*link_key;
 	unsigned long	flags;
 	u8		method;
@@ -764,10 +764,6 @@ static void smp_chan_destroy(struct l2cap_conn *conn)
 			kfree_rcu(smp->responder_ltk, rcu);
 		}
 
-		if (smp->remote_irk) {
-			list_del_rcu(&smp->remote_irk->list);
-			kfree_rcu(smp->remote_irk, rcu);
-		}
 	}
 
 	chan->data = NULL;
@@ -1043,16 +1039,29 @@ static void smp_notify_keys(struct l2cap_conn *conn)
 				SMP_AUTH_BONDING);
 	}
 
-	if (smp->remote_irk) {
-		mgmt_new_irk(hdev, smp->remote_irk, persistent);
+	if (test_bit(SMP_FLAG_REMOTE_IRK, &smp->flags)) {
+		struct smp_irk *irk;
+		bdaddr_t rpa;
+
+		if (hci_bdaddr_is_rpa(&hcon->dst, hcon->dst_type))
+			bacpy(&rpa, &hcon->dst);
+		else
+			bacpy(&rpa, BDADDR_ANY);
+
+		mutex_lock(&hdev->irks_lock);
+		irk = __hci_add_irk(hdev, &smp->id_addr, smp->id_addr_type,
+				    smp->irk, &rpa);
+		if (irk)
+			mgmt_new_irk(hdev, irk, persistent);
+		mutex_unlock(&hdev->irks_lock);
 
 		/* Now that user space can be considered to know the
 		 * identity address track the connection based on it
 		 * from now on (assuming this is an LE link).
 		 */
-		if (hcon->type == LE_LINK) {
-			bacpy(&hcon->dst, &smp->remote_irk->bdaddr);
-			hcon->dst_type = smp->remote_irk->addr_type;
+		if (irk && hcon->type == LE_LINK) {
+			bacpy(&hcon->dst, &smp->id_addr);
+			hcon->dst_type = smp->id_addr_type;
 			/* Use a short delay to make sure the new address is
 			 * propagated _before_ the channels.
 			 */
@@ -2517,51 +2526,106 @@ bool smp_pairing_in_progress(struct hci_conn *hcon)
 }
 
 int smp_cancel_and_remove_pairing(struct hci_dev *hdev, bdaddr_t *bdaddr,
-				  u8 addr_type)
+				  u8 addr_type, struct hci_conn **hconp)
 {
 	struct hci_conn *hcon;
-	struct l2cap_conn *conn;
-	struct l2cap_chan *chan;
-	struct smp_chan *smp;
 	int err;
 
+	lockdep_assert_held(&hdev->lock);
+
 	err = hci_remove_ltk(hdev, bdaddr, addr_type);
-	hci_remove_irk(hdev, bdaddr, addr_type);
 
-	hcon = hci_conn_hash_lookup_le(hdev, bdaddr, addr_type);
-	if (!hcon)
-		goto done;
+	list_for_each_entry(hcon, &hdev->conn_hash.list, list) {
+		struct l2cap_conn *conn;
+		struct l2cap_chan *chan;
+		struct smp_chan *smp;
+		bdaddr_t *peer_addr;
+		u8 peer_addr_type;
+		bdaddr_t dst;
+		u8 dst_type;
+		bool match;
 
-	lockdep_assert_held(&hcon->hdev->lock);
+		if (hcon->type != LE_LINK && hcon->type != ACL_LINK)
+			continue;
 
-	conn = hcon->l2cap_data;
-	if (!conn)
-		goto done;
+		lockdep_assert_held(&hcon->hdev->lock);
+		conn = hcon->l2cap_data;
+		if (!conn)
+			continue;
 
-	chan = conn->smp;
-	if (!chan)
-		goto done;
+		spin_lock(&conn->smp_lock);
+		chan = conn->smp;
+		if (chan)
+			chan = l2cap_chan_hold_unless_zero(chan);
+		spin_unlock(&conn->smp_lock);
+		if (!chan)
+			continue;
 
-	l2cap_chan_lock(chan);
+		/* Wait until SMP channel locks are released */
+		l2cap_chan_lock(chan);
 
-	smp = chan->data;
-	if (smp) {
-		/* Set keys to NULL to make sure smp_failure() does not try to
-		 * remove and free already invalidated rcu list entries. */
-		smp->ltk = NULL;
-		smp->responder_ltk = NULL;
-		smp->remote_irk = NULL;
+		dst_type = hcon->dst_type;
+		bacpy(&dst, &hcon->dst);
 
-		if (test_bit(SMP_FLAG_COMPLETE, &smp->flags))
-			smp_failure(conn, 0);
-		else
-			smp_failure(conn, SMP_UNSPECIFIED);
-		err = 0;
+		if (hcon->type == LE_LINK) {
+			peer_addr = hcon->out ? &hcon->resp_addr :
+						&hcon->init_addr;
+			peer_addr_type = hcon->out ? hcon->resp_addr_type :
+						     hcon->init_addr_type;
+			match = (!bacmp(&dst, bdaddr) &&
+				 dst_type == addr_type) ||
+				(bacmp(peer_addr, BDADDR_ANY) &&
+				 !bacmp(peer_addr, bdaddr) &&
+				 peer_addr_type == addr_type);
+		} else {
+			match = !bacmp(&dst, bdaddr) &&
+				addr_type == ADDR_LE_DEV_PUBLIC;
+		}
+
+		smp = chan->data;
+		if (!match && smp && test_bit(SMP_FLAG_REMOTE_IRK, &smp->flags))
+			match = !bacmp(&smp->id_addr, bdaddr) &&
+				smp->id_addr_type == addr_type;
+
+		if (!match) {
+			l2cap_chan_unlock(chan);
+			l2cap_chan_put(chan);
+			continue;
+		}
+
+		if (smp) {
+			/* Set keys to NULL to make sure smp_failure() does not
+			 * try to remove and free already invalidated rcu list
+			 * entries.
+			 */
+			smp->ltk = NULL;
+			smp->responder_ltk = NULL;
+
+			if (test_bit(SMP_FLAG_COMPLETE, &smp->flags))
+				smp_failure(conn, 0);
+			else
+				smp_failure(conn, SMP_UNSPECIFIED);
+			err = 0;
+		}
+
+		l2cap_chan_unlock(chan);
+		l2cap_chan_put(chan);
+
+		if (hcon->type == LE_LINK) {
+			bool exact = !bacmp(&dst, bdaddr) &&
+				     dst_type == addr_type;
+
+			if (hconp && (exact || !*hconp))
+				*hconp = hcon;
+			if (!exact) {
+				if (!hci_remove_ltk(hdev, &dst, dst_type))
+					err = 0;
+				hci_remove_irk(hdev, &dst, dst_type);
+			}
+		}
 	}
 
-	l2cap_chan_unlock(chan);
-
-done:
+	hci_remove_irk(hdev, bdaddr, addr_type);
 	return err;
 }
 
@@ -2666,7 +2730,6 @@ static int smp_cmd_ident_addr_info(struct l2cap_conn *conn,
 	struct l2cap_chan *chan = conn->smp;
 	struct smp_chan *smp = chan->data;
 	struct hci_conn *hcon = conn->hcon;
-	bdaddr_t rpa;
 
 	bt_dev_dbg(hcon->hdev, "");
 
@@ -2712,14 +2775,7 @@ static int smp_cmd_ident_addr_info(struct l2cap_conn *conn,
 
 	bacpy(&smp->id_addr, &info->bdaddr);
 	smp->id_addr_type = info->addr_type;
-
-	if (hci_bdaddr_is_rpa(&hcon->dst, hcon->dst_type))
-		bacpy(&rpa, &hcon->dst);
-	else
-		bacpy(&rpa, BDADDR_ANY);
-
-	smp->remote_irk = hci_add_irk(conn->hcon->hdev, &smp->id_addr,
-				      smp->id_addr_type, smp->irk, &rpa);
+	set_bit(SMP_FLAG_REMOTE_IRK, &smp->flags);
 
 distribute:
 	if (!(smp->remote_key_dist & KEY_DIST_MASK))
