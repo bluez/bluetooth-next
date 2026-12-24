@@ -210,12 +210,15 @@ struct btnxpuart_dev {
 	enum bootloader_param_change timeout_changed;
 	enum bootloader_param_change baudrate_changed;
 	bool helper_downloaded;
+	bool supply_enabled;
 
 	struct ps_data psdata;
 	struct btnxpuart_data *nxp_data;
 	struct pwrseq_desc *pwrseq;
 	struct reset_control *pdn;
 	struct hci_uart hu;
+	/* Only used for non-M.2 devices powered through HCI open/close. */
+	struct regulator *supply;
 };
 
 #define NXP_V1_FW_REQ_PKT	0xa5
@@ -756,7 +759,9 @@ static int nxp_download_firmware(struct hci_dev *hdev)
 	/* Wait till FW is downloaded */
 	err = wait_event_interruptible_timeout(nxpdev->fw_dnld_done_wait_q,
 					       !test_bit(BTNXPUART_FW_DOWNLOADING,
-							 &nxpdev->tx_state),
+							 &nxpdev->tx_state) ||
+					       test_bit(BTNXPUART_FW_DOWNLOAD_ABORT,
+							&nxpdev->tx_state),
 					       msecs_to_jiffies(60000));
 
 	if (nxpdev->fw && strlen(nxpdev->fw_name)) {
@@ -775,6 +780,9 @@ static int nxp_download_firmware(struct hci_dev *hdev)
 		bt_dev_err(hdev, "FW Download Aborted");
 		return -EINTR;
 	}
+
+	if (err < 0)
+		return err;
 
 	serdev_device_set_flow_control(nxpdev->serdev, true);
 
@@ -888,6 +896,73 @@ static bool ind_reset_in_progress(struct btnxpuart_dev *nxpdev)
 static bool fw_dump_in_progress(struct btnxpuart_dev *nxpdev)
 {
 	return test_bit(BTNXPUART_FW_DUMP_IN_PROGRESS, &nxpdev->tx_state);
+}
+
+static int btnxpuart_disable_supply(struct btnxpuart_dev *nxpdev)
+{
+	int err;
+
+	if (!nxpdev->supply || !nxpdev->supply_enabled)
+		return 0;
+
+	err = regulator_disable(nxpdev->supply);
+	if (err)
+		bt_dev_err(nxpdev->hdev,
+			   "Failed to disable vcc regulator: %d", err);
+	else
+		nxpdev->supply_enabled = false;
+
+	return err;
+}
+
+static int btnxpuart_enable_supply(struct btnxpuart_dev *nxpdev)
+{
+	int err;
+
+	if (!nxpdev->supply || nxpdev->supply_enabled)
+		return 0;
+
+	err = regulator_enable(nxpdev->supply);
+	if (err)
+		bt_dev_err(nxpdev->hdev,
+			   "Failed to enable vcc regulator: %d", err);
+	else
+		nxpdev->supply_enabled = true;
+
+	return err;
+}
+
+static bool btnxpuart_has_power_control(struct btnxpuart_dev *nxpdev)
+{
+	return nxpdev->pwrseq || nxpdev->supply;
+}
+
+static int btnxpuart_power_on(struct btnxpuart_dev *nxpdev)
+{
+	int err;
+
+	if (!nxpdev->pwrseq)
+		return btnxpuart_enable_supply(nxpdev);
+
+	err = pwrseq_enable(nxpdev->pwrseq);
+	if (err)
+		bt_dev_err(nxpdev->hdev, "Failed to enable UART power sequence: %d", err);
+
+	return err;
+}
+
+static int btnxpuart_power_off(struct btnxpuart_dev *nxpdev)
+{
+	int err;
+
+	if (!nxpdev->pwrseq)
+		return btnxpuart_disable_supply(nxpdev);
+
+	err = pwrseq_disable(nxpdev->pwrseq);
+	if (err)
+		bt_dev_err(nxpdev->hdev, "Failed to disable UART power sequence: %d", err);
+
+	return err;
 }
 
 static bool process_boot_signature(struct btnxpuart_dev *nxpdev)
@@ -1319,6 +1394,8 @@ static int nxp_set_baudrate_cmd(struct hci_dev *hdev, void *data)
 
 static int nxp_check_boot_sign(struct btnxpuart_dev *nxpdev)
 {
+	int err;
+
 	serdev_device_set_baudrate(nxpdev->serdev, HCI_NXP_PRI_BAUDRATE);
 	if (ind_reset_in_progress(nxpdev))
 		serdev_device_set_flow_control(nxpdev->serdev, false);
@@ -1326,10 +1403,17 @@ static int nxp_check_boot_sign(struct btnxpuart_dev *nxpdev)
 		serdev_device_set_flow_control(nxpdev->serdev, true);
 	set_bit(BTNXPUART_CHECK_BOOT_SIGNATURE, &nxpdev->tx_state);
 
-	return wait_event_interruptible_timeout(nxpdev->check_boot_sign_wait_q,
-					       !test_bit(BTNXPUART_CHECK_BOOT_SIGNATURE,
-							 &nxpdev->tx_state),
-					       msecs_to_jiffies(1000));
+	err = wait_event_interruptible_timeout(nxpdev->check_boot_sign_wait_q,
+					      !test_bit(BTNXPUART_CHECK_BOOT_SIGNATURE,
+							&nxpdev->tx_state) ||
+					      test_bit(BTNXPUART_FW_DOWNLOAD_ABORT,
+						       &nxpdev->tx_state),
+					      msecs_to_jiffies(1000));
+	clear_bit(BTNXPUART_CHECK_BOOT_SIGNATURE, &nxpdev->tx_state);
+	if (test_bit(BTNXPUART_FW_DOWNLOAD_ABORT, &nxpdev->tx_state))
+		return -EINTR;
+
+	return err;
 }
 
 static int nxp_set_ind_reset(struct hci_dev *hdev, void *data)
@@ -1453,14 +1537,20 @@ static int nxp_setup(struct hci_dev *hdev)
 	char *envp[] = {device_string, event_string, NULL};
 	int err = 0;
 
-	if (nxp_check_boot_sign(nxpdev)) {
+	err = nxp_check_boot_sign(nxpdev);
+	if (err < 0)
+		return err;
+	if (err) {
 		bt_dev_dbg(hdev, "Need FW Download.");
 		err = nxp_download_firmware(hdev);
 		if (err < 0)
 			return err;
+		serdev_device_set_baudrate(nxpdev->serdev, nxpdev->fw_init_baudrate);
+		nxpdev->current_baudrate = nxpdev->fw_init_baudrate;
 	} else {
 		bt_dev_info(hdev, "FW already running.");
 		clear_bit(BTNXPUART_FW_DOWNLOADING, &nxpdev->tx_state);
+		serdev_device_set_baudrate(nxpdev->serdev, nxpdev->current_baudrate);
 	}
 
 	snprintf(device_string, 30, "BTNXPUART_DEV=%s", dev_name(&serdev->dev));
@@ -1468,9 +1558,6 @@ static int nxp_setup(struct hci_dev *hdev)
 	bt_dev_dbg(hdev, "==== Send uevent: %s:%s ===", device_string,
 		   event_string);
 	kobject_uevent_env(&serdev->dev.kobj, KOBJ_CHANGE, envp);
-
-	serdev_device_set_baudrate(nxpdev->serdev, nxpdev->fw_init_baudrate);
-	nxpdev->current_baudrate = nxpdev->fw_init_baudrate;
 
 	ps_init(hdev);
 
@@ -1701,21 +1788,53 @@ static void btnxpuart_tx_work(struct work_struct *work)
 static int btnxpuart_open(struct hci_dev *hdev)
 {
 	struct btnxpuart_dev *nxpdev = hci_get_drvdata(hdev);
-	int err = 0;
+	int err;
+
+	if (test_bit(BTNXPUART_FW_DOWNLOAD_ABORT, &nxpdev->tx_state))
+		return -ENODEV;
 
 	err = serdev_device_open(nxpdev->serdev);
 	if (err) {
 		bt_dev_err(hdev, "Unable to open UART device %s",
 			   dev_name(&nxpdev->serdev->dev));
-	} else {
-		set_bit(BTNXPUART_SERDEV_OPEN, &nxpdev->tx_state);
+		return err;
 	}
+	set_bit(BTNXPUART_SERDEV_OPEN, &nxpdev->tx_state);
+
+	if (!btnxpuart_has_power_control(nxpdev))
+		return 0;
+
+	set_bit(BTNXPUART_FW_DOWNLOADING, &nxpdev->tx_state);
+	err = btnxpuart_power_on(nxpdev);
+	if (err)
+		goto close_serdev;
+
+	err = reset_control_deassert(nxpdev->pdn);
+	if (!err)
+		return 0;
+
+	bt_dev_err(hdev, "Failed to deassert PDn: %d", err);
+	btnxpuart_power_off(nxpdev);
+close_serdev:
+	clear_bit(BTNXPUART_SERDEV_OPEN, &nxpdev->tx_state);
+	serdev_device_close(nxpdev->serdev);
+	clear_bit(BTNXPUART_FW_DOWNLOADING, &nxpdev->tx_state);
 	return err;
 }
 
 static int btnxpuart_close(struct hci_dev *hdev)
 {
 	struct btnxpuart_dev *nxpdev = hci_get_drvdata(hdev);
+	struct ps_data *psdata = &nxpdev->psdata;
+	bool power_control = btnxpuart_has_power_control(nxpdev);
+	int err;
+
+	if (power_control) {
+		disable_work_sync(&psdata->work);
+		ps_control(hdev, PS_STATE_AWAKE);
+		cancel_work_sync(&nxpdev->tx_work);
+		clear_bit(BTNXPUART_TX_STATE_ACTIVE, &nxpdev->tx_state);
+	}
 
 	serdev_device_close(nxpdev->serdev);
 	skb_queue_purge(&nxpdev->txq);
@@ -1724,7 +1843,18 @@ static int btnxpuart_close(struct hci_dev *hdev)
 		nxpdev->rx_skb = NULL;
 	}
 	clear_bit(BTNXPUART_SERDEV_OPEN, &nxpdev->tx_state);
-	return 0;
+	if (!power_control)
+		return 0;
+
+	timer_delete_sync(&psdata->ps_timer);
+	psdata->cur_psmode = PS_MODE_DISABLE;
+	enable_work(&psdata->work);
+	clear_bit(BTNXPUART_FW_DOWNLOADING, &nxpdev->tx_state);
+
+	err = reset_control_assert(nxpdev->pdn);
+	if (err)
+		bt_dev_err(hdev, "Failed to assert PDn: %d", err);
+	return btnxpuart_power_off(nxpdev) ?: err;
 }
 
 static int btnxpuart_flush(struct hci_dev *hdev)
@@ -1868,6 +1998,7 @@ static int nxp_serdev_probe(struct serdev_device *serdev)
 				 &nxpdev->fw_init_baudrate);
 	if (!nxpdev->fw_init_baudrate)
 		nxpdev->fw_init_baudrate = FW_INIT_BAUDRATE;
+	nxpdev->current_baudrate = nxpdev->fw_init_baudrate;
 
 	device_property_read_u32(&nxpdev->serdev->dev, "max-speed",
 				 &nxpdev->secondary_baudrate);
@@ -1888,12 +2019,6 @@ static int nxp_serdev_probe(struct serdev_device *serdev)
 	if (IS_ERR(nxpdev->pdn))
 		return PTR_ERR(nxpdev->pdn);
 
-	err = devm_regulator_get_enable(&serdev->dev, "vcc");
-	if (err) {
-		dev_err(&serdev->dev, "Failed to enable vcc regulator\n");
-		return err;
-	}
-
 	if (nxp_m2_connector_is_available(&serdev->ctrl->dev)) {
 		struct pwrseq_desc *pwrseq;
 
@@ -1902,10 +2027,17 @@ static int nxp_serdev_probe(struct serdev_device *serdev)
 			return dev_err_probe(&serdev->dev, PTR_ERR(pwrseq),
 					     "failed to get pwrseq\n");
 
+		/* The connector sequencer owns the M.2 supply rails. */
 		nxpdev->pwrseq = pwrseq;
-		err = pwrseq_enable(pwrseq);
-		if (err)
-			goto err_pwrseq_put;
+	} else {
+		nxpdev->supply = devm_regulator_get_optional(&serdev->dev, "vcc");
+		if (IS_ERR(nxpdev->supply)) {
+			err = PTR_ERR(nxpdev->supply);
+			if (err != -ENODEV)
+				return dev_err_probe(&serdev->dev, err,
+						     "Failed to get vcc regulator\n");
+			nxpdev->supply = NULL;
+		}
 	}
 
 	/* Initialize and register HCI device */
@@ -1916,7 +2048,8 @@ static int nxp_serdev_probe(struct serdev_device *serdev)
 		goto err_pwrseq_put;
 	}
 
-	reset_control_deassert(nxpdev->pdn);
+	if (!btnxpuart_has_power_control(nxpdev))
+		reset_control_deassert(nxpdev->pdn);
 
 	nxpdev->hdev = hdev;
 	nxpdev->hu.hdev = hdev;
@@ -1944,6 +2077,9 @@ static int nxp_serdev_probe(struct serdev_device *serdev)
 	if (bacmp(&ba, BDADDR_ANY))
 		hci_set_quirk(hdev, HCI_QUIRK_USE_BDADDR_PROPERTY);
 
+	if (btnxpuart_has_power_control(nxpdev))
+		hci_set_quirk(hdev, HCI_QUIRK_NON_PERSISTENT_SETUP);
+
 	err = ps_setup(hdev);
 	if (err)
 		goto probe_fail;
@@ -1961,7 +2097,8 @@ static int nxp_serdev_probe(struct serdev_device *serdev)
 	return 0;
 
 probe_fail:
-	reset_control_assert(nxpdev->pdn);
+	if (!btnxpuart_has_power_control(nxpdev))
+		reset_control_assert(nxpdev->pdn);
 	hci_free_dev(hdev);
 err_pwrseq_put:
 	if (nxpdev->pwrseq)
@@ -1974,12 +2111,12 @@ static void nxp_serdev_remove(struct serdev_device *serdev)
 	struct btnxpuart_dev *nxpdev = serdev_device_get_drvdata(serdev);
 	struct hci_dev *hdev = nxpdev->hdev;
 
-	if (is_fw_downloading(nxpdev)) {
-		set_bit(BTNXPUART_FW_DOWNLOAD_ABORT, &nxpdev->tx_state);
-		clear_bit(BTNXPUART_FW_DOWNLOADING, &nxpdev->tx_state);
-		wake_up_interruptible(&nxpdev->check_boot_sign_wait_q);
-		wake_up_interruptible(&nxpdev->fw_dnld_done_wait_q);
-	} else {
+	set_bit(BTNXPUART_FW_DOWNLOAD_ABORT, &nxpdev->tx_state);
+	wake_up_interruptible(&nxpdev->check_boot_sign_wait_q);
+	wake_up_interruptible(&nxpdev->fw_dnld_done_wait_q);
+
+	if (!is_fw_downloading(nxpdev) &&
+	    test_bit(BTNXPUART_SERDEV_OPEN, &nxpdev->tx_state)) {
 		/* Restore FW baudrate to fw_init_baudrate if changed.
 		 * This will ensure FW baudrate is in sync with
 		 * driver baudrate in case this driver is re-inserted.
@@ -1992,9 +2129,12 @@ static void nxp_serdev_remove(struct serdev_device *serdev)
 
 	hci_unregister_dev(hdev);
 	ps_cleanup(nxpdev);
-	reset_control_assert(nxpdev->pdn);
 	if (nxpdev->pwrseq)
 		pwrseq_put(nxpdev->pwrseq);
+	else if (nxpdev->supply)
+		btnxpuart_disable_supply(nxpdev);
+	else
+		reset_control_assert(nxpdev->pdn);
 	hci_free_dev(hdev);
 }
 
