@@ -8675,6 +8675,16 @@ static void le_read_features_complete(struct hci_dev *hdev, void *data, int err)
 
 	bt_dev_dbg(hdev, "err %d", err);
 
+	/* The link is up, only the answer is late */
+	if (err == -ETIMEDOUT) {
+		hci_dev_lock(hdev);
+		if (hci_conn_valid(hdev, conn) && conn->state == BT_CONFIG) {
+			conn->state = BT_CONNECTED;
+			hci_connect_cfm(conn, 0x00);
+		}
+		hci_dev_unlock(hdev);
+	}
+
 	hci_conn_drop(conn);
 	hci_conn_put(conn);
 }
