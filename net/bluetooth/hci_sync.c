@@ -2143,6 +2143,13 @@ fail:
 	return err;
 }
 
+/* A command which was cancelled or has timed out may still be run */
+static bool hci_cmd_result_unknown(int err)
+{
+	return err == -ECANCELED || err == -EHOSTDOWN || err == -ETIMEDOUT ||
+	       err == -EINTR;
+}
+
 static int hci_start_adv_sync(struct hci_dev *hdev, u8 instance)
 {
 	int err;
@@ -3011,6 +3018,7 @@ static int hci_le_add_accept_list_sync(struct hci_dev *hdev,
 /* This function disables/pause all advertising instances */
 static int hci_pause_advertising_sync(struct hci_dev *hdev)
 {
+	int retries = 2;
 	int err;
 	int old_state;
 
@@ -3041,8 +3049,15 @@ static int hci_pause_advertising_sync(struct hci_dev *hdev)
 
 	/* Call to disable any advertisements active on the controller.
 	 * This will succeed even if no advertisements are configured.
+	 *
+	 * If the command was cancelled or has timed out, the controller may
+	 * have disabled them all the same, and nothing would enable them
+	 * again. Repeated, it has no effect on what is disabled already. The
+	 * timeout of a command may abort the next one too, so repeat it twice.
 	 */
-	err = hci_disable_advertising_sync(hdev);
+	do {
+		err = hci_disable_advertising_sync(hdev);
+	} while (hci_cmd_result_unknown(err) && retries--);
 	if (err)
 		return err;
 
