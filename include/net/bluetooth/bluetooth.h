@@ -55,7 +55,8 @@
 #define BTPROTO_HIDP	6
 #define BTPROTO_AVDTP	7
 #define BTPROTO_ISO	8
-#define BTPROTO_LAST	BTPROTO_ISO
+#define BTPROTO_PA	9
+#define BTPROTO_LAST	BTPROTO_PA
 
 #define SOL_HCI		0
 #define SOL_L2CAP	6
@@ -357,6 +358,9 @@ struct bt_codecs {
 #define BT_PKT_SEQNUM		22
 
 #define BT_SCM_PKT_SEQNUM	0x05
+
+#define BT_PA_PARAMS		23
+#define BT_PA_ADV_DATA		24
 
 __printf(1, 2)
 void bt_info(const char *fmt, ...);
@@ -770,6 +774,57 @@ static inline int iso_exit(void)
 }
 
 static inline bool iso_inited(void)
+{
+	return false;
+}
+#endif
+
+/* What is done with an advertising set, for pa_train_keeps() */
+enum pa_adv_op {
+	PA_ADV_DATA,
+	PA_ADV_SETUP,
+	PA_ADV_ENABLE,
+};
+
+#if IS_ENABLED(CONFIG_BT_LE)
+int pa_init(void);
+int pa_exit(void);
+bool pa_inited(void);
+void pa_train_end_sync(struct hci_dev *hdev, u8 reason);
+bool pa_train_end_set(struct hci_dev *hdev, u8 instance);
+void pa_train_drop(struct hci_dev *hdev);
+bool pa_train_keeps(struct hci_dev *hdev, u8 instance, enum pa_adv_op op);
+#else
+static inline int pa_init(void)
+{
+	return 0;
+}
+
+static inline int pa_exit(void)
+{
+	return 0;
+}
+
+static inline bool pa_inited(void)
+{
+	return false;
+}
+
+static inline void pa_train_end_sync(struct hci_dev *hdev, u8 reason)
+{
+}
+
+static inline bool pa_train_end_set(struct hci_dev *hdev, u8 instance)
+{
+	return false;
+}
+
+static inline void pa_train_drop(struct hci_dev *hdev)
+{
+}
+
+static inline bool pa_train_keeps(struct hci_dev *hdev, u8 instance,
+				  enum pa_adv_op op)
 {
 	return false;
 }
