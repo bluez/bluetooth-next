@@ -889,6 +889,9 @@ static void __l2cap_chan_close(struct l2cap_chan *chan, int reason)
 
 	BT_DBG("chan %p state %s", chan, state_to_string(chan->state));
 
+	if (test_bit(FLAG_DEL, &chan->flags))
+		return;
+
 	/* A channel waiting for the response of its request can't be
 	 * disconnected nor deleted since the peer doesn't know about it yet:
 	 * refuse it if it was accepted, and leave it to be deleted by the
@@ -1120,8 +1123,8 @@ static int l2cap_get_ident(struct l2cap_conn *conn)
 static void l2cap_send_acl(struct l2cap_conn *conn, struct sk_buff *skb,
 			   u8 flags)
 {
-	/* Check if the hcon still valid before attempting to send */
-	if (hci_conn_valid(conn->hcon->hdev, conn->hcon))
+	/* Check if the hcon and hchan are still valid before sending */
+	if (conn->hchan && hci_conn_valid(conn->hcon->hdev, conn->hcon))
 		hci_send_acl(conn->hchan, skb, flags);
 	else
 		kfree_skb(skb);
