@@ -300,6 +300,8 @@ static u8 hci_cc_reset(struct hci_dev *hdev, void *data, struct sk_buff *skb)
 	hci_dev_lock(hdev);
 	hci_bdaddr_list_clear(&hdev->le_accept_list);
 	hci_bdaddr_list_clear(&hdev->le_resolv_list);
+	/* The reset removed the advertising sets */
+	bacpy(&hdev->adv_random_addr, BDADDR_ANY);
 	hci_dev_unlock(hdev);
 
 	return rp->status;
@@ -1489,14 +1491,19 @@ static u8 hci_cc_le_set_adv_set_random_addr(struct hci_dev *hdev, void *data,
 		return rp->status;
 
 	cp = hci_sent_cmd_data(hdev, HCI_OP_LE_SET_ADV_SET_RAND_ADDR);
-	/* Update only in case the adv instance since handle 0x00 shall be using
-	 * HCI_OP_LE_SET_RANDOM_ADDR since that allows both extended and
-	 * non-extended adverting.
-	 */
-	if (!cp || !cp->handle)
+	if (!cp)
 		return rp->status;
 
 	hci_dev_lock(hdev);
+
+	/* Set 0x00 has no adv_info of its own: an instance which uses it is
+	 * recorded by hci_set_adv_set_random_addr_sync().
+	 */
+	if (!cp->handle) {
+		bacpy(&hdev->adv_random_addr, &cp->bdaddr);
+		hci_dev_unlock(hdev);
+		return rp->status;
+	}
 
 	adv = hci_find_adv_instance(hdev, cp->handle);
 	if (adv) {
@@ -1532,6 +1539,10 @@ static u8 hci_cc_le_remove_adv_set(struct hci_dev *hdev, void *data,
 
 	hci_dev_lock(hdev);
 
+	/* A removed set loses its random address */
+	if (!*instance)
+		bacpy(&hdev->adv_random_addr, BDADDR_ANY);
+
 	err = hci_remove_adv_instance(hdev, *instance);
 	if (!err)
 		mgmt_advertising_removed(hci_skb_sk(hdev->sent_cmd), hdev,
@@ -1558,6 +1569,8 @@ static u8 hci_cc_le_clear_adv_sets(struct hci_dev *hdev, void *data,
 		return rp->status;
 
 	hci_dev_lock(hdev);
+
+	bacpy(&hdev->adv_random_addr, BDADDR_ANY);
 
 	list_for_each_entry_safe(adv, n, &hdev->adv_instances, list) {
 		u8 instance = adv->instance;
@@ -6784,7 +6797,7 @@ static void hci_le_ext_adv_term_evt(struct hci_dev *hdev, void *data,
 		if (adv)
 			bacpy(&conn->resp_addr, &adv->random_addr);
 		else if (!ev->handle)
-			bacpy(&conn->resp_addr, &hdev->random_addr);
+			bacpy(&conn->resp_addr, &hdev->adv_random_addr);
 	}
 
 unlock:
