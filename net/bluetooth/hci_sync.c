@@ -1279,6 +1279,21 @@ static int hci_disable_ext_adv_instance_sync(struct hci_dev *hdev, u8 instance)
 				     size, data, HCI_CMD_TIMEOUT);
 }
 
+/* The command complete handlers record the random addresses in hdev with
+ * hdev->lock held.
+ */
+static bool hci_random_addr_recorded(struct hci_dev *hdev, bdaddr_t *recorded,
+				     bdaddr_t *random_addr)
+{
+	bool equal;
+
+	hci_dev_lock(hdev);
+	equal = !bacmp(recorded, random_addr);
+	hci_dev_unlock(hdev);
+
+	return equal;
+}
+
 static int hci_set_adv_set_random_addr_sync(struct hci_dev *hdev, u8 instance,
 					    bdaddr_t *random_addr)
 {
@@ -1289,13 +1304,16 @@ static int hci_set_adv_set_random_addr_sync(struct hci_dev *hdev, u8 instance,
 
 	if (!instance) {
 		/* Instance 0x00 doesn't have an adv_info, instead it uses
-		 * hdev->random_addr to track its address so whenever it needs
-		 * to be updated this also set the random address since
+		 * hdev->adv_random_addr to track the address of its set. Keep
+		 * the random address of the controller the same, since
 		 * hdev->random_addr is shared with scan state machine.
 		 */
-		err = hci_set_random_addr_sync(hdev, random_addr);
-		if (err)
-			return err;
+		if (!hci_random_addr_recorded(hdev, &hdev->random_addr,
+					      random_addr)) {
+			err = hci_set_random_addr_sync(hdev, random_addr);
+			if (err)
+				return err;
+		}
 	} else {
 		hci_dev_lock(hdev);
 		adv = hci_find_adv_instance(hdev, instance);
@@ -1316,9 +1334,9 @@ static int hci_set_adv_set_random_addr_sync(struct hci_dev *hdev, u8 instance,
 
 	/* hci_cc_le_set_adv_set_random_addr() records the address of the
 	 * instance numbered as the handle, and leaves handle 0x00 to
-	 * hdev->random_addr, so record it here for an instance using another
-	 * handle: instance 1 on handle 0x00, on a controller supporting a
-	 * single advertising set.
+	 * hdev->adv_random_addr, so record it here for an instance using
+	 * another handle: instance 1 on handle 0x00, on a controller
+	 * supporting a single advertising set.
 	 */
 	hci_dev_lock(hdev);
 
@@ -1641,7 +1659,13 @@ int hci_setup_ext_adv_instance_sync(struct hci_dev *hdev, u8 instance)
 			}
 			hci_dev_unlock(hdev);
 		} else {
-			if (!bacmp(&random_addr, &hdev->random_addr))
+			/* hdev->random_addr doesn't tell: the address may have
+			 * been set with LE Set Random Address only, which
+			 * leaves the set without one.
+			 */
+			if (hci_random_addr_recorded(hdev,
+						     &hdev->adv_random_addr,
+						     &random_addr))
 				return 0;
 		}
 
@@ -6396,6 +6420,7 @@ int hci_dev_close_sync(struct hci_dev *hdev)
 	memset(hdev->dev_class, 0, sizeof(hdev->dev_class));
 	bacpy(&hdev->random_addr, BDADDR_ANY);
 	hci_dev_lock(hdev);
+	bacpy(&hdev->adv_random_addr, BDADDR_ANY);
 	hci_codec_list_clear(&hdev->local_codecs);
 	hci_dev_unlock(hdev);
 
@@ -7474,7 +7499,8 @@ static int hci_le_ext_directed_advertising_sync(struct hci_dev *hdev,
 	/* Check if random address need to be updated */
 	if (own_addr_type == ADDR_LE_DEV_RANDOM &&
 	    bacmp(&random_addr, BDADDR_ANY) &&
-	    bacmp(&random_addr, &hdev->random_addr)) {
+	    !hci_random_addr_recorded(hdev, &hdev->adv_random_addr,
+				      &random_addr)) {
 		err = hci_set_adv_set_random_addr_sync(hdev, 0x00,
 						       &random_addr);
 		if (err)
