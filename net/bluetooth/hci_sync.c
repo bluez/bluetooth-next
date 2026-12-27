@@ -1830,10 +1830,16 @@ int hci_disable_per_advertising_sync(struct hci_dev *hdev, u8 instance)
 	u8 handle = instance;
 	int err;
 
-	/* If periodic advertising already disabled there is nothing to do. */
+	/* If periodic advertising already disabled there is nothing to do.
+	 * Instance 0x00, which a BIG may use, has no adv_info: a flag keeps
+	 * its state, as HCI_LE_ADV_0 does for its advertising.
+	 */
 	hci_dev_lock(hdev);
 	adv = hci_find_adv_instance(hdev, instance);
-	enabled = adv && adv->periodic_enabled;
+	if (instance)
+		enabled = adv && adv->periodic_enabled;
+	else
+		enabled = hci_dev_test_flag(hdev, HCI_LE_PER_ADV_0);
 	if (adv)
 		handle = adv->handle;
 	hci_dev_unlock(hdev);
@@ -1847,8 +1853,14 @@ int hci_disable_per_advertising_sync(struct hci_dev *hdev, u8 instance)
 
 	err = __hci_cmd_sync_status(hdev, HCI_OP_LE_SET_PER_ADV_ENABLE,
 				    sizeof(cp), &cp, HCI_CMD_TIMEOUT);
-	if (err || handle == instance)
+	if (err)
 		return err;
+
+	if (!instance)
+		hci_dev_clear_flag(hdev, HCI_LE_PER_ADV_0);
+
+	if (handle == instance)
+		return 0;
 
 	/* Handle 0 is shared with global advertising, so the completion
 	 * cannot identify the software instance from the command alone.
@@ -1957,8 +1969,15 @@ static int hci_enable_per_advertising_sync(struct hci_dev *hdev, u8 instance)
 
 	err = __hci_cmd_sync_status(hdev, HCI_OP_LE_SET_PER_ADV_ENABLE,
 				    sizeof(cp), &cp, HCI_CMD_TIMEOUT);
-	if (err || handle == instance)
+	if (err)
 		return err;
+
+	/* See hci_disable_per_advertising_sync() */
+	if (!instance)
+		hci_dev_set_flag(hdev, HCI_LE_PER_ADV_0);
+
+	if (handle == instance)
+		return 0;
 
 	/* Handle 0 is shared with global advertising, so the completion
 	 * cannot identify the software instance from the command alone.
@@ -2263,6 +2282,14 @@ int hci_remove_ext_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 	if (!ext_adv_capable(hdev))
 		return 0;
 
+	/* The controller refuses to remove an advertising set which has
+	 * periodic advertising enabled. It goes first, so the set is still
+	 * counted as enabled when HCI_LE_PER_ADV is updated.
+	 */
+	err = hci_disable_per_advertising_sync(hdev, instance);
+	if (err)
+		return err;
+
 	err = hci_disable_ext_adv_instance_sync(hdev, instance);
 	if (err)
 		return err;
@@ -2278,10 +2305,13 @@ int hci_remove_ext_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 			 * Advertising doesn't own the set while Global
 			 * Advertising is on, and the set may still be enabled
 			 * for it, which the controller would refuse to remove.
+			 * Neither does it own the set while instance 0x00 has
+			 * its periodic advertising on it, for a BIG.
 			 */
 			global = !handle &&
 				 (hci_dev_test_flag(hdev, HCI_ADVERTISING) ||
-				  hci_dev_test_flag(hdev, HCI_LE_ADV_0));
+				  hci_dev_test_flag(hdev, HCI_LE_ADV_0) ||
+				  hci_dev_test_flag(hdev, HCI_LE_PER_ADV_0));
 		}
 
 		hci_dev_unlock(hdev);
@@ -2396,6 +2426,36 @@ int hci_schedule_adv_instance_sync(struct hci_dev *hdev, u8 instance,
 	return hci_start_adv_sync(hdev, instance);
 }
 
+/* The controller refuses to clear the advertising sets while one of them has
+ * periodic advertising enabled, also set 0x00 for a BIG on instance 0x00.
+ */
+static int hci_disable_per_advertising_all_sync(struct hci_dev *hdev)
+{
+	u8 instances[U8_MAX];
+	struct adv_info *adv;
+	u8 i, n = 0;
+	int err;
+
+	err = hci_disable_per_advertising_sync(hdev, 0x00);
+	if (err)
+		return err;
+
+	hci_dev_lock(hdev);
+	list_for_each_entry(adv, &hdev->adv_instances, list) {
+		if (adv->periodic_enabled && n < ARRAY_SIZE(instances))
+			instances[n++] = adv->instance;
+	}
+	hci_dev_unlock(hdev);
+
+	for (i = 0; i < n; i++) {
+		err = hci_disable_per_advertising_sync(hdev, instances[i]);
+		if (err)
+			return err;
+	}
+
+	return 0;
+}
+
 static int hci_clear_adv_sets_sync(struct hci_dev *hdev, struct sock *sk)
 {
 	int err;
@@ -2405,6 +2465,10 @@ static int hci_clear_adv_sets_sync(struct hci_dev *hdev, struct sock *sk)
 
 	/* Disable instance 0x00 to disable all instances */
 	err = hci_disable_ext_adv_instance_sync(hdev, 0x00);
+	if (err)
+		return err;
+
+	err = hci_disable_per_advertising_all_sync(hdev);
 	if (err)
 		return err;
 
@@ -6240,6 +6304,7 @@ static int hci_dev_shutdown(struct hci_dev *hdev)
 
 int hci_dev_close_sync(struct hci_dev *hdev)
 {
+	struct adv_info *adv;
 	struct hci_conn *conn;
 	bool auto_off;
 	int err = 0;
@@ -6397,6 +6462,16 @@ int hci_dev_close_sync(struct hci_dev *hdev)
 	bacpy(&hdev->random_addr, BDADDR_ANY);
 	hci_dev_lock(hdev);
 	hci_codec_list_clear(&hdev->local_codecs);
+
+	/* The controller loses its advertising sets with the reset at the
+	 * close or at the next open. An instance which is left, as after
+	 * HCIDEVRESET, has nothing enabled then: to disable its periodic
+	 * advertising would fail, and the power off with it.
+	 */
+	list_for_each_entry(adv, &hdev->adv_instances, list) {
+		adv->enabled = false;
+		adv->periodic_enabled = false;
+	}
 	hci_dev_unlock(hdev);
 
 	hci_dev_put(hdev);
@@ -7424,6 +7499,13 @@ static int hci_le_ext_directed_advertising_sync(struct hci_dev *hdev,
 	int err;
 	bdaddr_t random_addr;
 	u8 own_addr_type;
+
+	/* Advertising set 0x00 is removed below, which the controller
+	 * refuses while a BIG has its periodic advertising on it. It is not
+	 * disabled for that: the BIG would stay without its train.
+	 */
+	if (hci_dev_test_flag(hdev, HCI_LE_PER_ADV_0))
+		return -EBUSY;
 
 	err = hci_update_random_address_sync(hdev, false, conn_use_rpa(conn),
 					     &own_addr_type);
