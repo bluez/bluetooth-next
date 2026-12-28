@@ -1532,6 +1532,10 @@ static u8 hci_cc_le_remove_adv_set(struct hci_dev *hdev, void *data,
 
 	hci_dev_lock(hdev);
 
+	/* The advertising set with handle 0x00 is not enabled anymore */
+	if (!*instance)
+		hci_dev_clear_flag(hdev, HCI_LE_ADV_0);
+
 	err = hci_remove_adv_instance(hdev, *instance);
 	if (!err)
 		mgmt_advertising_removed(hci_skb_sk(hdev->sent_cmd), hdev,
@@ -1558,6 +1562,8 @@ static u8 hci_cc_le_clear_adv_sets(struct hci_dev *hdev, void *data,
 		return rp->status;
 
 	hci_dev_lock(hdev);
+
+	hci_dev_clear_flag(hdev, HCI_LE_ADV_0);
 
 	list_for_each_entry_safe(adv, n, &hdev->adv_instances, list) {
 		u8 instance = adv->instance;
