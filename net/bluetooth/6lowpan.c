@@ -44,6 +44,7 @@ struct skb_cb {
  * The list contains struct lowpan_dev elements.
  */
 static LIST_HEAD(bt_6lowpan_devices);
+static struct workqueue_struct *bt_6lowpan_wq;
 static DEFINE_SPINLOCK(devices_lock);
 
 static bool enable_6lowpan;
@@ -792,7 +793,7 @@ retry:
 				dev->closing = true;
 				list_del_rcu(&dev->list);
 				spin_unlock(&devices_lock);
-				schedule_work(&dev->delete_netdev);
+				queue_work(bt_6lowpan_wq, &dev->delete_netdev);
 			} else {
 				spin_unlock(&devices_lock);
 			}
@@ -876,7 +877,7 @@ static void chan_close_cb(struct l2cap_chan *chan)
 
 		ifdown(dev->netdev);
 
-		schedule_work(&entry->delete_netdev);
+		queue_work(bt_6lowpan_wq, &entry->delete_netdev);
 	} else {
 		spin_unlock(&devices_lock);
 	}
@@ -1343,6 +1344,12 @@ static struct notifier_block bt_6lowpan_dev_notifier = {
 
 static int __init bt_6lowpan_init(void)
 {
+	int err;
+
+	bt_6lowpan_wq = alloc_workqueue("bt_6lowpan", 0, 0);
+	if (!bt_6lowpan_wq)
+		return -ENOMEM;
+
 	lowpan_enable_debugfs = debugfs_create_file_unsafe("6lowpan_enable",
 							   0644, bt_debugfs,
 							   NULL,
@@ -1351,7 +1358,15 @@ static int __init bt_6lowpan_init(void)
 						     bt_debugfs, NULL,
 						     &lowpan_control_fops);
 
-	return register_netdevice_notifier(&bt_6lowpan_dev_notifier);
+	err = register_netdevice_notifier(&bt_6lowpan_dev_notifier);
+	if (err) {
+		debugfs_remove(lowpan_enable_debugfs);
+		debugfs_remove(lowpan_control_debugfs);
+		destroy_workqueue(bt_6lowpan_wq);
+		return err;
+	}
+
+	return 0;
 }
 
 static void __exit bt_6lowpan_exit(void)
@@ -1366,6 +1381,7 @@ static void __exit bt_6lowpan_exit(void)
 	}
 
 	disconnect_devices();
+	destroy_workqueue(bt_6lowpan_wq);
 
 	unregister_netdevice_notifier(&bt_6lowpan_dev_notifier);
 }
