@@ -1012,6 +1012,15 @@ bool mgmt_get_connectable(struct hci_dev *hdev)
 	return hci_dev_test_flag(hdev, HCI_CONNECTABLE);
 }
 
+/* Whether Set Advertising or Set Low Energy is pending: the settings do not
+ * tell yet what will advertise.
+ */
+bool mgmt_adv_pending(struct hci_dev *hdev)
+{
+	return pending_find(MGMT_OP_SET_ADVERTISING, hdev) ||
+	       pending_find(MGMT_OP_SET_LE, hdev);
+}
+
 static int service_cache_sync(struct hci_dev *hdev, void *data)
 {
 	hci_update_eir_sync(hdev);
@@ -2244,7 +2253,15 @@ static int set_le_sync(struct hci_dev *hdev, void *data)
 	mutex_unlock(&hdev->mgmt_pending_lock);
 
 	if (!val) {
-		hci_clear_adv_instance_sync(hdev, NULL, 0x00, true);
+		/* The train of a PA socket ends with Low Energy. If the
+		 * controller refuses to end it, the instances stay: the power
+		 * off has to disable the train before it clears the
+		 * advertising sets.
+		 */
+		pa_train_end_sync(hdev, HCI_ERROR_LOCAL_HOST_TERM);
+
+		if (!hci_dev_test_flag(hdev, HCI_LE_PA_TRAIN))
+			hci_clear_adv_instance_sync(hdev, NULL, 0x00, true);
 
 		if (hci_dev_test_flag(hdev, HCI_LE_ADV))
 			hci_disable_advertising_sync(hdev);
@@ -2256,6 +2273,14 @@ static int set_le_sync(struct hci_dev *hdev, void *data)
 	}
 
 	err = hci_write_le_host_supported_sync(hdev, val, 0);
+
+	/* No command is sent where the host feature bit is clear already,
+	 * and so nothing has cleared the settings.
+	 */
+	if (!err && !val) {
+		hci_dev_clear_flag(hdev, HCI_LE_ENABLED);
+		hci_dev_clear_flag(hdev, HCI_ADVERTISING);
+	}
 
 	/* Make sure the controller has a good default for
 	 * advertising data. Restrict the update to when LE
@@ -2780,7 +2805,14 @@ static int set_le(struct sock *sk, struct hci_dev *hdev, void *data, u16 len)
 	val = !!cp->val;
 	enabled = lmp_host_le_capable(hdev);
 
-	if (!hdev_is_powered(hdev) || val == enabled) {
+	/* Off is not answered from the settings while a PA socket has a
+	 * train, which set_le_sync() ends: the setting can be on with the
+	 * host feature bit clear, as after Set Low Energy on and HCIDEVUP
+	 * while the controller was still up from its setup.
+	 */
+	if (!hdev_is_powered(hdev) ||
+	    (val == enabled &&
+	     (val || !hci_dev_test_flag(hdev, HCI_LE_PA_TRAIN)))) {
 		bool changed = false;
 
 		if (val != hci_dev_test_flag(hdev, HCI_LE_ENABLED)) {

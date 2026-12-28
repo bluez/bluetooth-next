@@ -300,6 +300,9 @@ static u8 hci_cc_reset(struct hci_dev *hdev, void *data, struct sk_buff *skb)
 	hci_dev_lock(hdev);
 	hci_bdaddr_list_clear(&hdev->le_accept_list);
 	hci_bdaddr_list_clear(&hdev->le_resolv_list);
+
+	/* The train of a PA socket ends with the advertising sets */
+	pa_train_reset(hdev);
 	hci_dev_unlock(hdev);
 
 	return rp->status;
