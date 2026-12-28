@@ -8556,7 +8556,7 @@ static void l2cap_security_cfm(struct hci_conn *hcon, u8 status, u8 encrypt)
 
 /* Append fragment into frame respecting the maximum len of rx_skb */
 static int l2cap_recv_frag(struct l2cap_conn *conn, struct sk_buff *skb,
-			   u16 len)
+			   unsigned int len)
 {
 	if (!conn->rx_skb) {
 		/* Allocate skb for the complete frame (with header) */
@@ -8571,7 +8571,7 @@ static int l2cap_recv_frag(struct l2cap_conn *conn, struct sk_buff *skb,
 	}
 
 	/* Copy as much as the rx_skb can hold */
-	len = min_t(u16, len, skb->len);
+	len = min(len, skb->len);
 	skb_copy_from_linear_data(skb, skb_put(conn->rx_skb, len), len);
 	skb_pull(skb, len);
 	conn->rx_len -= len;
