@@ -8607,8 +8607,7 @@ static int l2cap_recv_len(struct l2cap_conn *conn, struct sk_buff *skb)
 	conn->rx_skb = NULL;
 
 	/* Reallocates rx_skb using the exact expected length */
-	len = l2cap_recv_frag(conn, rx_skb,
-			      len + (L2CAP_HDR_SIZE - L2CAP_LEN_SIZE));
+	len = l2cap_recv_frag(conn, rx_skb, len + L2CAP_HDR_SIZE);
 	kfree_skb(rx_skb);
 
 	return len;
