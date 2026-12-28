@@ -8677,6 +8677,10 @@ int l2cap_recv_acldata(struct hci_dev *hdev, u16 handle,
 
 	mutex_lock(&conn->lock);
 
+	/* conn->hchan is NULL after l2cap_conn_del() was called */
+	if (!conn->hchan)
+		goto drop;
+
 	switch (flags) {
 	case ACL_START:
 	case ACL_START_NO_FLUSH:
