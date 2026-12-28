@@ -86,8 +86,6 @@ static const char *qbtc_category_name(int category)
 #define QBT_FLAG_MSFT_EXT		BIT(5)
 /* BTC supports software reset */
 #define QBT_FLAG_SW_RESET		BIT(6)
-/* BTC supports memdump */
-#define QBT_FLAG_MEMDUMP		BIT(7)
 /* take foundry as a factor to select NVM */
 #define QBT_FLAG_FOUNDRY_NVM		BIT(8)
 /* select NVM based on board ID to download */
@@ -136,7 +134,7 @@ struct qbtc_id {
 /* multi-subsys BTC here */
 #define QBTC_INFO_FLAGS_MSUBSYS	(QBT_FLAG_HAS_PERI | QBT_FLAG_AOSP_EXT | \
 				 QBT_FLAG_MSFT_EXT | QBT_FLAG_SW_RESET | \
-				 QBT_FLAG_MEMDUMP | QBT_FLAG_BID_NVM | \
+				 QBT_FLAG_BID_NVM | \
 				 QBT_FLAG_NVM_FALLBACK | QBT_FLAG_CMD_TIMEOUT_MEMDUMP)
 
 static const struct qbtc_info qbtc_msubsys_qcc2072 = {
@@ -676,15 +674,12 @@ struct qhci_devcd {
  * @subsys: QHCI subsys this memdump belongs to
  * @seqno: next expected sequence number
  * @from: which channel this memdump comes from, marked by hci_skb_pkt_type()
- * @submit_size: bytes submitted to HCI devcoredump for the subsys
  */
 struct btqcom_memdump {
 	u32 size;
 	int subsys;
 	u16 seqno;
 	u8 from;
-
-	u32 submit_size;
 };
 
 /*
@@ -704,10 +699,6 @@ struct btqcom_memdump {
  * @misc_flags: flags made from QBT_MISC_* bits defined above
  * @work_flags: flags made from QBT_WORK_* bits defined above
  * @dwork: delayed work to handle @work_flags
- * @md_ready: memdump functionality is ready
- * @md_state: devcoredump state as notified by the HCI devcoredump core
- * @md_submit_err: first error submitting to HCI devcoredump, 0 if none
- * @md_submit_size: total bytes submitted to HCI devcoredump, headers included
  * @md_pending_flags: QMD_FLAG_PENDING_* flags tracking per-subsystem memdump
  * @md: per-subsystem memdump collection track
  * @devcd: driver-local HCI devcoredump
@@ -740,10 +731,6 @@ struct btqcom_data {
 	unsigned long		work_flags;
 	struct delayed_work	dwork;
 
-	bool md_ready;
-	enum devcoredump_state md_state;
-	int md_submit_err;
-	u32 md_submit_size;
 	unsigned long md_pending_flags;
 	struct btqcom_memdump md;
 	struct qhci_devcd devcd;
@@ -1065,67 +1052,66 @@ static const u32 btqcom_memdump_maxsize[] = {
 };
 
 /*
- * btqcom_memdump_hdr_room - helper to fill a memdump header up to 512 bytes
- * @skb: the devcoredump header skb to fill
- *
- * Return: bytes safe to write into @skb.
- */
-static int btqcom_memdump_hdr_room(struct sk_buff *skb)
-{
-	int end_marker_len = sizeof(HCI_DEVCD_HDR_END_MARKER) - 1;
-	/*
-	 * don't use skb_tailroom(): observed to differ from requested
-	 * alloc_size - skb->len
-	 */
-	int avail_room = HCI_DEVCD_HDR_SIZE_MAX - skb->len;
-	u8 *ptr;
-
-	/* 1 char + '\n' at least */
-	if (avail_room >= end_marker_len + 2)
-		return avail_room - end_marker_len;
-
-	if (avail_room == end_marker_len)
-		return 0;
-
-	/* Avoid a blank line ('\n\n') in the header */
-	skb_trim(skb, HCI_DEVCD_HDR_SIZE_MAX - end_marker_len - 1);
-	ptr = skb_tail_pointer(skb) - 1;
-	if (*ptr == '\n')
-		*ptr = ' ';
-	skb_put_u8(skb, '\n');
-
-	return 0;
-}
-
-/*
  * btqcom_memdump_hdr - build the 512B memdump header
  * @hdev: the HCI device
- * @skb: the skb to build the header into
+ * @is_first: whether the header to build is the first one
  *
+ * The first header also carries generic and transport-specific info.
  * Its 'Memdump Size' field is the size of the following payload.
+ *
+ * Return: the header skb, or an ERR_PTR() on failure.
  */
-static void btqcom_memdump_hdr(struct hci_dev *hdev, struct sk_buff *skb)
+static struct sk_buff *btqcom_memdump_hdr(struct hci_dev *hdev, bool is_first)
 {
+	int end_marker_len = strlen(HCI_DEVCD_HDR_END_MARKER);
 	struct btqcom_data *qbt_data = hci_get_priv(hdev);
-	int avail_room = btqcom_memdump_hdr_room(skb);
+	struct qhci_devcd *qcd = &qbt_data->devcd;
 	struct btqcom_memdump *md = &qbt_data->md;
 	struct qbtc_subsys_data *subsys_data;
-	char buf[HCI_DEVCD_HDR_SIZE_MAX];
 	struct qhci_btc_ver *btc_ver;
+	struct sk_buff *hdr_skb;
 	const char *build_info;
 	u16 board_id;
+	size_t size;
 	int len = 0;
+	char *buf;
 
-	if (!avail_room)
-		return;
+	hdr_skb = alloc_skb(HCI_DEVCD_HDR_SIZE_MAX, GFP_KERNEL);
+	if (!hdr_skb)
+		return ERR_PTR(-ENOMEM);
 
-	len += scnprintf(buf + len, sizeof(buf) - len, "Header Size: %d\n",
+	buf = hdr_skb->data;
+	size = HCI_DEVCD_HDR_SIZE_MAX - end_marker_len;
+	if (is_first) {
+		/*
+		 * Compatible with the HCI devcoredump which appends '\0'.
+		 * DONE is used since only qhci_devcd_complete() creates
+		 * the devcoredump.
+		 */
+		len += scnprintf(buf + len, size - len,
+				 "Bluetooth devcoredump\nState: %d\n",
+				 HCI_DEVCOREDUMP_DONE);
+		len += 1;
+
+		len += scnprintf(buf + len, size - len, "Driver: %s\n",
+				 qbt_data->drv_name);
+		len += scnprintf(buf + len, size - len, "Vendor: Qualcomm\n");
+		len += scnprintf(buf + len, size - len, "Controller Name: %s\n",
+				 qbt_data->btc_name);
+		len += scnprintf(buf + len, size - len, "Controller Category: %s\n",
+				 qbtc_category_name(qbt_data->category));
+
+		if (qcd->xport_hdr)
+			len += qcd->xport_hdr(hdev, buf + len, size - len);
+	}
+
+	len += scnprintf(buf + len, size - len, "Header Size: %d\n",
 			 HCI_DEVCD_HDR_SIZE_MAX);
-	len += scnprintf(buf + len, sizeof(buf) - len, "Memdump Size: %u\n",
+	len += scnprintf(buf + len, size - len, "Memdump Size: %u\n",
 			 md->size);
-	len += scnprintf(buf + len, sizeof(buf) - len, "Channel: %s\n",
+	len += scnprintf(buf + len, size - len, "Channel: %s\n",
 			 qhci_pkt_type_name(md->from));
-	len += scnprintf(buf + len, sizeof(buf) - len, "Owner: %s\n",
+	len += scnprintf(buf + len, size - len, "Owner: %s\n",
 			 qhci_subsys_name(md->subsys));
 
 	switch (md->subsys) {
@@ -1148,78 +1134,50 @@ static void btqcom_memdump_hdr(struct hci_dev *hdev, struct sk_buff *skb)
 		break;
 	}
 
-	len += scnprintf(buf + len, sizeof(buf) - len, "SoC Version: 0x%08x\n",
+	len += scnprintf(buf + len, size - len, "SoC Version: 0x%08x\n",
 			 btc_ver->soc_ver);
-	len += scnprintf(buf + len, sizeof(buf) - len, "ROM Version: 0x%04x\n",
+	len += scnprintf(buf + len, size - len, "ROM Version: 0x%04x\n",
 			 btc_ver->rom_ver);
-	len += scnprintf(buf + len, sizeof(buf) - len, "Patch Version: 0x%04x\n",
+	len += scnprintf(buf + len, size - len, "Patch Version: 0x%04x\n",
 			 btc_ver->patch_ver);
-	len += scnprintf(buf + len, sizeof(buf) - len, "Board ID: 0x%04x\n",
+	len += scnprintf(buf + len, size - len, "Board ID: 0x%04x\n",
 			 board_id);
-	len += scnprintf(buf + len, sizeof(buf) - len, "Firmware Version: %s\n",
-			 build_info);
 
-	if (len > avail_room) {
-		bt_dev_warn(hdev, "memdump header truncated (%d -> %d bytes)",
-			    len, avail_room);
-		len = avail_room;
-		if (buf[len - 2] == '\n')
-			buf[len - 2] = ' ';
-		buf[len - 1] = '\n';
+	len += snprintf(buf + len, size - len, "Firmware Version: %s\n",
+			build_info);
+	if (len > size) {
+		len = size;
+		bt_dev_warn(hdev, "%s memdump header truncated",
+			    qhci_subsys_name(md->subsys));
 	}
 
-	skb_put_data(skb, buf, len);
+	memset(buf + len, 'P', size - len);
+	/* Avoid a blank line ('\n\n') in the header */
+	if (buf[size - 2] == '\n')
+		buf[size - 2] = ' ';
+	buf[size - 1] = '\n';
+
+	skb_put(hdr_skb, size);
+	skb_put_data(hdr_skb, HCI_DEVCD_HDR_END_MARKER, end_marker_len);
+
+	return hdr_skb;
 }
 
 /*
- * btusb_qcom_memdump_hdr - build the 512B external header
- * @hdev: the HCI device
- * @skb: the skb to build the header into
+ * Used as the qhci_dmp_hdr_t callback for qhci_devcd_register() to write
+ * USB-specific memdump header info.
  */
-static void btusb_qcom_memdump_hdr(struct hci_dev *hdev, struct sk_buff *skb)
+static int btusb_qcom_memdump_hdr(struct hci_dev *hdev, char *buf, size_t size)
 {
 	struct btusb_qcom *xport_data = btusb_qcom_xport_data(hdev);
-	int end_marker_len = sizeof(HCI_DEVCD_HDR_END_MARKER) - 1;
-	struct btqcom_data *qbt_data = hci_get_priv(hdev);
-	char buf[HCI_DEVCD_HDR_SIZE_MAX];
-	const char *vendor = "Qualcomm";
-	int avail_room;
 	int len = 0;
 
-	/*
-	 * compatible with the HCI devcoredump which appends '\0'.
-	 * Only qhci_devcd_complete() creates the devcoredump.
-	 */
-	len += scnprintf(buf + len, sizeof(buf) - len,
-			 "Bluetooth devcoredump\nState: %d\n",
-			 HCI_DEVCOREDUMP_DONE);
-	len += 1;
-
-	len += scnprintf(buf + len, sizeof(buf) - len, "Driver: %s\n",
-			 qbt_data->drv_name);
-	len += scnprintf(buf + len, sizeof(buf) - len, "Vendor: %s\n", vendor);
-	len += scnprintf(buf + len, sizeof(buf) - len, "Controller Name: %s\n",
-			 qbt_data->btc_name);
-	len += scnprintf(buf + len, sizeof(buf) - len, "Controller Category: %s\n",
-			 qbtc_category_name(qbt_data->category));
-
-	len += scnprintf(buf + len, sizeof(buf) - len, "VID: 0x%04x\n",
+	len += scnprintf(buf + len, size - len, "VID: 0x%04x\n",
 			 xport_data->idVendor);
-	len += scnprintf(buf + len, sizeof(buf) - len, "PID: 0x%04x\n",
+	len += scnprintf(buf + len, size - len, "PID: 0x%04x\n",
 			 xport_data->idProduct);
 
-	skb_put_data(skb, buf, len);
-
-	btqcom_memdump_hdr(hdev, skb);
-
-	/*
-	 * Deliberately overfill to skb's full 512 bytes, then leverage
-	 * btqcom_memdump_hdr_room() to trim it back to the expected boundary.
-	 */
-	avail_room = HCI_DEVCD_HDR_SIZE_MAX - skb->len;
-	memset(skb_put(skb, avail_room), 'P', avail_room);
-	btqcom_memdump_hdr_room(skb);
-	skb_put_data(skb, HCI_DEVCD_HDR_END_MARKER, end_marker_len);
+	return len;
 }
 
 /* Used as the notify_change_t callback for qhci_devcd_register(). */
@@ -1227,40 +1185,27 @@ static void btusb_qcom_notify_memdump(struct hci_dev *hdev, int state)
 {
 	struct btusb_qcom *xport_data = btusb_qcom_xport_data(hdev);
 	struct btqcom_data *qbt_data = hci_get_priv(hdev);
-	enum devcoredump_state old_state;
 
-	old_state = qbt_data->md_state;
-
-	bt_dev_dbg(hdev, "memdump notify state: %s -> %s",
-		   hci_devcd_state_name(old_state),
-		   hci_devcd_state_name(state));
 	bt_dev_dbg(hdev, "misc_flags: 0x%lx", READ_ONCE(qbt_data->misc_flags));
-	bt_dev_dbg(hdev, "md_pending_flags: 0x%lx, md_submit_err: %d",
-		   READ_ONCE(qbt_data->md_pending_flags),
-		   READ_ONCE(qbt_data->md_submit_err));
+	bt_dev_dbg(hdev, "md_pending_flags: 0x%lx",
+		   READ_ONCE(qbt_data->md_pending_flags));
 
 	switch (state) {
 	case HCI_DEVCOREDUMP_IDLE:
 		break;
 	case HCI_DEVCOREDUMP_ACTIVE:
 		usb_autopm_get_interface_no_resume(xport_data->intf);
-		bt_dev_dbg(hdev, "memdump notify: get autopm refcount");
 		break;
 	case HCI_DEVCOREDUMP_TIMEOUT:
-		bt_dev_err(hdev, "memdump notify: %s", hci_devcd_state_name(state));
-		qbt_data->md_submit_err = -ETIMEDOUT;
-		qbt_data->md_pending_flags = 0;
+		WRITE_ONCE(qbt_data->md_pending_flags, 0);
 		test_and_clear_bit(QBT_MISC_MEMDUMP_INCOMING,
 				   &qbt_data->misc_flags);
 		fallthrough;
 	case HCI_DEVCOREDUMP_DONE:
 	case HCI_DEVCOREDUMP_ABORT:
 		usb_autopm_put_interface_no_suspend(xport_data->intf);
-		bt_dev_dbg(hdev, "memdump notify: put autopm refcount");
 		break;
 	}
-
-	qbt_data->md_state = state;
 
 	if (state == HCI_DEVCOREDUMP_TIMEOUT)
 		btqcom_reset_async(hdev, 0);
@@ -1272,6 +1217,31 @@ static inline void btqcom_reset_memdump(struct btqcom_memdump *md)
 {
 	memset(md, 0x00, sizeof(*md));
 	md->subsys  = QHCI_SUBSYS_INVALID;
+}
+
+static u32 btqcom_get_memdump_size_flags(struct btqcom_data *qbt_data,
+					 unsigned long *pending_flags)
+{
+	u32 dump_size;
+
+	if (qbt_data->category != QBTC_CAT_MSUBSYS) {
+		*pending_flags = QMD_FLAG_PENDING_BT;
+		return HCI_DEVCD_HDR_SIZE_MAX + qbt_data->md.size;
+	}
+
+	*pending_flags = QMD_FLAG_PENDING_BT | QMD_FLAG_PENDING_PERI;
+	dump_size = HCI_DEVCD_HDR_SIZE_MAX +
+		    btqcom_memdump_maxsize[QHCI_SUBSYS_BT] +
+		    HCI_DEVCD_HDR_SIZE_MAX +
+		    btqcom_memdump_maxsize[QHCI_SUBSYS_PERI];
+
+	if (qbt_data->flags & QBT_FLAG_HAS_TMEL) {
+		*pending_flags |= QMD_FLAG_PENDING_TMEL;
+		dump_size += HCI_DEVCD_HDR_SIZE_MAX +
+			     btqcom_memdump_maxsize[QHCI_SUBSYS_TMEL];
+	}
+
+	return dump_size;
 }
 
 /*
@@ -1290,12 +1260,10 @@ static int btqcom_submit_memdump(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct btqcom_data *qbt_data = hci_get_priv(hdev);
 	struct btqcom_memdump *md = &qbt_data->md;
-	unsigned int dump_size, seg_len;
 	bool is_first_subsys = false;
+	struct sk_buff *hdr_skb;
+	u32 dump_size = 0;
 	int ret = 0;
-
-	dump_size = 0;
-	seg_len = skb->len;
 
 	if (md->seqno == 0) {
 		if (!test_and_set_bit(QBT_MISC_MEMDUMP_INCOMING,
@@ -1303,25 +1271,8 @@ static int btqcom_submit_memdump(struct hci_dev *hdev, struct sk_buff *skb)
 			/* wake the waiter in btusb_do_cmd_timeout_work() */
 			wake_up_var(&qbt_data->misc_flags);
 			is_first_subsys = true;
-			qbt_data->md_submit_err = 0;
-			qbt_data->md_submit_size = 0;
-			if (qbt_data->category == QBTC_CAT_MSUBSYS) {
-				qbt_data->md_pending_flags = QMD_FLAG_PENDING_BT |
-							     QMD_FLAG_PENDING_PERI;
-				dump_size = HCI_DEVCD_HDR_SIZE_MAX +
-					    btqcom_memdump_maxsize[QHCI_SUBSYS_BT] +
-					    HCI_DEVCD_HDR_SIZE_MAX +
-					    btqcom_memdump_maxsize[QHCI_SUBSYS_PERI];
-
-				if (qbt_data->flags & QBT_FLAG_HAS_TMEL) {
-					qbt_data->md_pending_flags |= QMD_FLAG_PENDING_TMEL;
-					dump_size += HCI_DEVCD_HDR_SIZE_MAX +
-						     btqcom_memdump_maxsize[QHCI_SUBSYS_TMEL];
-				}
-			} else {
-				qbt_data->md_pending_flags = QMD_FLAG_PENDING_BT;
-				dump_size = HCI_DEVCD_HDR_SIZE_MAX + md->size;
-			}
+			dump_size = btqcom_get_memdump_size_flags(qbt_data,
+								  &qbt_data->md_pending_flags);
 		}
 
 		bt_dev_info(hdev, "%s memdump incoming: %u bytes",
@@ -1333,64 +1284,30 @@ static int btqcom_submit_memdump(struct hci_dev *hdev, struct sk_buff *skb)
 			ret = qhci_devcd_init(hdev, dump_size);
 			if (ret) {
 				kfree_skb(skb);
-				bt_dev_err(hdev, "init memdump failed: %pe",
-					   ERR_PTR(ret));
 				return ret;
 			}
 		}
 
-		if (!qbt_data->md_submit_err) {
-			struct sk_buff *hdr_skb;
-
-			hdr_skb = alloc_skb(HCI_DEVCD_HDR_SIZE_MAX, GFP_KERNEL);
-			if (hdr_skb) {
-				if (is_first_subsys)
-					btusb_qcom_memdump_hdr(hdev, hdr_skb);
-				else
-					btqcom_memdump_hdr(hdev, hdr_skb);
-				if (hdr_skb->len < HCI_DEVCD_HDR_SIZE_MAX)
-					skb_put_zero(hdr_skb,
-						     HCI_DEVCD_HDR_SIZE_MAX - hdr_skb->len);
-				ret = qhci_devcd_append(hdev, hdr_skb);
-			} else {
-				ret = -ENOMEM;
-			}
-			if (ret) {
-				qhci_devcd_abort(hdev);
-				kfree_skb(skb);
-				bt_dev_err(hdev, "append memdump header failed: %pe",
-					   ERR_PTR(ret));
-				return ret;
-			}
-			qbt_data->md_submit_size += HCI_DEVCD_HDR_SIZE_MAX;
-			bt_dev_info(hdev, "%s memdump header appended: %u bytes",
-				    qhci_subsys_name(md->subsys), HCI_DEVCD_HDR_SIZE_MAX);
-		}
-	}
-
-	ret = qbt_data->md_submit_err;
-	if (ret) {
-		kfree_skb(skb);
-	} else {
-		ret = qhci_devcd_append(hdev, skb);
-		if (unlikely(ret)) {
+		hdr_skb = btqcom_memdump_hdr(hdev, is_first_subsys);
+		if (IS_ERR(hdr_skb))
+			ret = PTR_ERR(hdr_skb);
+		else
+			ret = qhci_devcd_append(hdev, hdr_skb);
+		if (ret) {
 			qhci_devcd_abort(hdev);
-			bt_dev_err(hdev, "append memdump failed: %pe", ERR_PTR(ret));
-		} else {
-			md->submit_size += seg_len;
-			qbt_data->md_submit_size += seg_len;
+			kfree_skb(skb);
+			return ret;
 		}
+		bt_dev_info(hdev, "%s memdump header appended: %u bytes",
+			    qhci_subsys_name(md->subsys), HCI_DEVCD_HDR_SIZE_MAX);
 	}
+
+	ret = qhci_devcd_append(hdev, skb);
+	if (ret)
+		qhci_devcd_abort(hdev);
 
 	if (md->seqno != QHCI_MEMDUMP_SEQ_LAST)
 		return ret;
-
-	if (md->submit_size == md->size)
-		bt_dev_info(hdev, "%s memdump fully collected",
-			    qhci_subsys_name(md->subsys));
-	else
-		bt_dev_err(hdev, "%s memdump partially collected %u/%u bytes",
-			   qhci_subsys_name(md->subsys), md->submit_size, md->size);
 
 	qbt_data->md_pending_flags &= ~qmd_subsys_to_flag(md->subsys);
 	if (qbt_data->md_pending_flags) {
@@ -1402,21 +1319,10 @@ static int btqcom_submit_memdump(struct hci_dev *hdev, struct sk_buff *skb)
 	if (test_and_clear_bit(QBT_MISC_MEMDUMP_INCOMING, &qbt_data->misc_flags))
 		bt_dev_dbg(hdev, "clear MEMDUMP_INCOMING on memdump completion");
 
-	if (ret) {
-		bt_dev_err(hdev, "memdump complete failed: %pe", ERR_PTR(ret));
-		return ret;
-	}
+	if (!ret)
+		ret = qhci_devcd_complete(hdev);
 
-	ret = qhci_devcd_complete(hdev);
-	if (ret) {
-		qhci_devcd_abort(hdev);
-		bt_dev_err(hdev, "memdump complete failed: %pe", ERR_PTR(ret));
-	} else {
-		ret = 1;
-		bt_dev_info(hdev, "memdump completed: %u bytes",
-			    qbt_data->md_submit_size);
-	}
-	return ret;
+	return ret < 0 ? ret : 1;
 }
 
 /*
@@ -1511,15 +1417,9 @@ static int btqcom_handle_memdump(struct hci_dev *hdev, struct sk_buff *skb)
 
 out_abort_md:
 	kfree_skb(skb);
-	if (qbt_data->md_pending_flags && !qbt_data->md_submit_err) {
-		qhci_devcd_abort(hdev);
-		bt_dev_err(hdev, "abort memdump");
-	}
+	qhci_devcd_abort(hdev);
 
 out_reset_md:
-	if (ret < 0 && !qbt_data->md_submit_err)
-		qbt_data->md_submit_err = ret;
-
 	if (seq_no == QHCI_MEMDUMP_SEQ_LAST)
 		btqcom_reset_memdump(md);
 
@@ -2931,9 +2831,6 @@ static int btusb_do_reset_work(struct hci_dev *hdev, void *type)
 
 	bt_dev_dbg(hdev, "%s reset: misc_flags(0x%lx)", (char *)type,
 		   READ_ONCE(qbt_data->misc_flags));
-	bt_dev_dbg(hdev, "md_state: %s, md_submit_err: %d",
-		   hci_devcd_state_name(READ_ONCE(qbt_data->md_state)),
-		   READ_ONCE(qbt_data->md_submit_err));
 
 	if (test_and_set_bit(QBT_MISC_RESET_ACTIVE, &qbt_data->misc_flags)) {
 		bt_dev_info(hdev, "reset already in progress");
@@ -3006,8 +2903,7 @@ static int btusb_do_cmd_timeout_work(struct hci_dev *hdev,
 	unsigned int wait_ms = 0;
 	int ret = 0;
 
-	if (!(qbt_data->flags & QBT_FLAG_MEMDUMP) ||
-	    !(qbt_data->flags & QBT_FLAG_CMD_TIMEOUT_MEMDUMP))
+	if (!(qbt_data->flags & QBT_FLAG_CMD_TIMEOUT_MEMDUMP))
 		goto out_reset;
 
 	switch (qbt_data->category) {
@@ -3097,7 +2993,6 @@ static void btqcom_hw_error(struct hci_dev *hdev, u8 code)
 {
 	const char *subsys_name = qhci_subsys_name(QHCI_SUBSYS_PERI);
 	struct btqcom_data *qbt_data = hci_get_priv(hdev);
-	int res;
 
 	if (!test_bit(QBT_MISC_HWERR_PERI, &qbt_data->misc_flags)) {
 		set_bit(QBT_MISC_HWERR_BT, &qbt_data->misc_flags);
@@ -3106,19 +3001,10 @@ static void btqcom_hw_error(struct hci_dev *hdev, u8 code)
 
 	bt_dev_info(hdev, "%s hardware error (0x%02x)", subsys_name, code);
 	bt_dev_dbg(hdev, "md_pending_flags: 0x%lx", qbt_data->md_pending_flags);
-	bt_dev_dbg(hdev, "md_submit_err: %d", qbt_data->md_submit_err);
 
-	if (qbt_data->md_pending_flags && !qbt_data->md_submit_err) {
-		res = qhci_devcd_complete(hdev);
-		if (res)
-			bt_dev_err(hdev, "memdump complete on %s hardware error failed: %pe",
-				   subsys_name, ERR_PTR(res));
-		else
-			bt_dev_info(hdev, "memdump completed on %s hardware error: %u bytes",
-				    subsys_name, qbt_data->md_submit_size);
-	}
+	qhci_devcd_complete(hdev);
 
-	qbt_data->md_pending_flags = 0;
+	WRITE_ONCE(qbt_data->md_pending_flags, 0);
 
 	if (test_and_clear_bit(QBT_MISC_MEMDUMP_INCOMING, &qbt_data->misc_flags))
 		bt_dev_dbg(hdev, "clear MEMDUMP_INCOMING on %s hardware error", subsys_name);
@@ -4058,11 +3944,8 @@ static void devm_btusb_qcom_deinit(void *data)
 		return;
 
 	xport_data = qbt_data->xport_data;
-	if (qbt_data->md_ready) {
-		qhci_devcd_abort(qbt_data->hdev);
-		mutex_destroy(&qbt_data->devcd.lock);
-		qbt_data->md_ready = false;
-	}
+	qhci_devcd_abort(qbt_data->hdev);
+	mutex_destroy(&qbt_data->devcd.lock);
 	mutex_destroy(&qbt_data->req_mutex);
 	mutex_destroy(&xport_data->tx_mutex);
 
@@ -4089,18 +3972,16 @@ static int btusb_qcom_init(struct btqcom_data *qbt_data)
 {
 	struct btusb_qcom *xport_data = qbt_data->xport_data;
 	struct hci_dev *hdev = qbt_data->hdev;
+	unsigned int timeout_ms = 8000;
 	int res;
 
 	/* just in case the BTC has been reporting memdump */
-	if (qbt_data->md_ready)
+	if (qbt_data->inited)
 		qhci_devcd_abort(hdev);
 
 	WRITE_ONCE(qbt_data->misc_flags, 0);
 	WRITE_ONCE(qbt_data->work_flags, 0);
 
-	qbt_data->md_state = HCI_DEVCOREDUMP_IDLE;
-	qbt_data->md_submit_err = 0;
-	qbt_data->md_submit_size = 0;
 	qbt_data->md_pending_flags = 0;
 	btqcom_reset_memdump(&qbt_data->md);
 
@@ -4139,16 +4020,11 @@ static int btusb_qcom_init(struct btqcom_data *qbt_data)
 	hdev->handle_ev_vendor  = btqcom_handle_ev_vendor;
 	hdev->recv_vendor_pkt   = btqcom_recv_vendor_pkt;
 
-	qbt_data->md_ready = false;
-	if (qbt_data->flags & QBT_FLAG_MEMDUMP) {
-		unsigned int timeout_ms = 8000;
-
-		if (qbt_data->category == QBTC_CAT_MSUBSYS)
-			timeout_ms = 12000;
-		qhci_devcd_register(hdev, btusb_qcom_trigger_memdump, NULL,
-				    btusb_qcom_notify_memdump, timeout_ms);
-		qbt_data->md_ready = true;
-	}
+	if (qbt_data->category == QBTC_CAT_MSUBSYS)
+		timeout_ms = 12000;
+	qhci_devcd_register(hdev, btusb_qcom_trigger_memdump,
+			    btusb_qcom_memdump_hdr,
+			    btusb_qcom_notify_memdump, timeout_ms);
 
 	/* pairs with smp_load_acquire() in btusb_qcom_disconnect() */
 	smp_store_release(&qbt_data->inited, true);
@@ -4280,7 +4156,6 @@ static int btqcom_post_setup(struct hci_dev *hdev)
 	int res;
 
 	bt_dev_dbg(hdev, "flags: 0x%lx", qbt_data->flags);
-	bt_dev_info(hdev, "memdump ready? %s", str_yes_no(qbt_data->md_ready));
 
 	qbt_config_fw_logging(hdev, qbt_data->fw_logging);
 
@@ -4436,8 +4311,7 @@ int btusb_qcom_disconnect(struct hci_dev *hdev)
 	bt_dev_dbg(hdev, "disconnection: misc_flags(0x%lx)",
 		   READ_ONCE(qbt_data->misc_flags));
 
-	if (qbt_data->md_ready)
-		qhci_devcd_abort(hdev);
+	qhci_devcd_abort(hdev);
 
 	qperi_tx_sync_cancel_sync(hdev, -ENODEV);
 	if (test_and_clear_bit(QBT_MISC_CMD_TIMEOUT, &qbt_data->misc_flags)) {
