@@ -3842,8 +3842,14 @@ static void __check_timeout(struct hci_dev *hdev, unsigned int cnt, u8 type)
 	case LE_LINK:
 		/* tx timeout must be longer than maximum link supervision
 		 * timeout (40.9 seconds)
+		 *
+		 * Without dedicated LE buffers cnt is acl_cnt, which either
+		 * link type can use up, so go by the last use of that pool.
 		 */
-		timeout = hdev->le_last_tx + HCI_ACL_TX_TIMEOUT;
+		if (hdev->le_pkts)
+			timeout = hdev->le_last_tx + HCI_ACL_TX_TIMEOUT;
+		else
+			timeout = hdev->acl_last_tx + HCI_ACL_TX_TIMEOUT;
 		break;
 	case CIS_LINK:
 	case BIS_LINK:
@@ -4000,7 +4006,10 @@ static void hci_sched_le(struct hci_dev *hdev)
 			skb = skb_dequeue(&chan->data_q);
 
 			hci_send_conn_frame(hdev, chan->conn, skb);
-			hdev->le_last_tx = jiffies;
+			if (hdev->le_pkts)
+				hdev->le_last_tx = jiffies;
+			else
+				hdev->acl_last_tx = jiffies;
 
 			(*cnt)--;
 			chan->sent++;
