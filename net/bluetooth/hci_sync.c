@@ -2124,6 +2124,99 @@ fail:
 	return err;
 }
 
+/* A command which was cancelled or has timed out may still be run */
+static bool hci_cmd_result_unknown(int err)
+{
+	return err == -ECANCELED || err == -EHOSTDOWN || err == -ETIMEDOUT ||
+	       err == -EINTR;
+}
+
+/* An enable command has failed with @err. If it was cancelled or has timed
+ * out, the controller may run it all the same, and its completion may come
+ * too late: what it enables counts as enabled then, so that the end of the
+ * train disables it, and what runs before that pauses the advertising.
+ * Not after a reset, in which the controller has lost the set.
+ */
+static void hci_adv_enable_failed(struct hci_dev *hdev, u8 instance, int err,
+				  bool periodic)
+{
+	struct adv_info *adv;
+
+	if (!hci_cmd_result_unknown(err))
+		return;
+
+	hci_dev_lock(hdev);
+
+	adv = hci_find_adv_instance(hdev, instance);
+	if (hci_dev_test_flag(hdev, HCI_LE_PA_TRAIN_LOST))
+		adv = NULL;
+
+	if (adv && periodic) {
+		adv->periodic_enabled = true;
+	} else if (adv) {
+		adv->enabled = true;
+		hci_dev_set_flag(hdev, HCI_LE_ADV);
+	}
+
+	hci_dev_unlock(hdev);
+}
+
+/* Start the train of a PA socket on @instance, which has been added.
+ *
+ * Nothing else advertises by the settings, but an advertising set may be
+ * enabled all the same: set 0x00 after Set Advertising was turned off during
+ * a connection or a discovery, which only clears the setting, or after a
+ * restart of the advertising which has run just before, or the set of an
+ * instance which MGMT has dropped without a command. All sets are disabled
+ * first. HCI_LE_ADV_0 would keep HCI_LE_ADV set once the train ends.
+ *
+ * Periodic advertising is enabled first and starts with the advertising set.
+ * Enabled after it, the first advertising packet may not point to the train
+ * yet, and a scanner which filters duplicates does not look at a later one.
+ */
+int hci_start_pa_train_sync(struct hci_dev *hdev, u8 instance,
+			    u16 min_interval, u16 max_interval)
+{
+	int err;
+
+	err = hci_disable_ext_adv_instance_sync(hdev, 0x00);
+	if (err)
+		return err;
+
+	hci_dev_clear_flag(hdev, HCI_LE_ADV_0);
+
+	err = hci_setup_ext_adv_instance_sync(hdev, instance);
+	if (err)
+		return err;
+
+	/* A reset has ended the train, and the set was set up after it. If the
+	 * reset comes later, the controller refuses the next command.
+	 */
+	if (hci_dev_test_flag(hdev, HCI_LE_PA_TRAIN_LOST))
+		return -ECANCELED;
+
+	err = hci_set_per_adv_params_sync(hdev, instance, min_interval,
+					  max_interval);
+	if (err)
+		return err;
+
+	err = hci_set_per_adv_data_sync(hdev, instance);
+	if (err)
+		return err;
+
+	err = hci_enable_per_advertising_sync(hdev, instance);
+	if (err) {
+		hci_adv_enable_failed(hdev, instance, err, true);
+		return err;
+	}
+
+	err = hci_enable_ext_advertising_sync(hdev, instance);
+	if (err)
+		hci_adv_enable_failed(hdev, instance, err, false);
+
+	return err;
+}
+
 static int hci_start_adv_sync(struct hci_dev *hdev, u8 instance)
 {
 	int err;
@@ -6331,6 +6424,9 @@ int hci_dev_close_sync(struct hci_dev *hdev)
 	 */
 	drain_workqueue(hdev->workqueue);
 
+	/* The train of a PA socket ends with the controller */
+	pa_train_drop(hdev);
+
 	hci_dev_lock(hdev);
 
 	hci_discovery_set_state(hdev, DISCOVERY_STOPPED);
@@ -6778,6 +6874,7 @@ static int hci_disconnect_all_sync(struct hci_dev *hdev, u8 reason)
 
 /* This function perform power off HCI command sequence as follows:
  *
+ * End the train of a PA socket
  * Clear Advertising
  * Stop Discovery
  * Disconnect all connections
@@ -6799,6 +6896,9 @@ static int hci_power_off_sync(struct hci_dev *hdev)
 		if (err)
 			goto out;
 	}
+
+	/* The train of a PA socket ends before the sets are cleared */
+	pa_train_end_sync(hdev, HCI_ERROR_REMOTE_POWER_OFF);
 
 	err = hci_clear_adv_sync(hdev, NULL, false);
 	if (err)
@@ -7249,6 +7349,7 @@ static int hci_pause_scan_sync(struct hci_dev *hdev)
 
 /* This function performs the HCI suspend procedures in the follow order:
  *
+ * End the train of a PA socket
  * Pause discovery (active scanning/inquiry)
  * Pause Directed Advertising/Advertising
  * Pause Scanning (passive scanning in case discovery was not active)
@@ -7270,6 +7371,9 @@ int hci_suspend_sync(struct hci_dev *hdev)
 
 	/* Mark device as suspended */
 	hdev->suspended = true;
+
+	/* The train of a PA socket ends before the controller sleeps */
+	pa_train_end_sync(hdev, HCI_ERROR_REMOTE_POWER_OFF);
 
 	/* Pause discovery if not already stopped */
 	hci_pause_discovery_sync(hdev);
