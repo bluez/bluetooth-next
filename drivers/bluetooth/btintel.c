@@ -1334,6 +1334,18 @@ static bool btintel_firmware_version(struct hci_dev *hdev,
 
 	while (fw_ptr - fw->data < fw->size) {
 		struct hci_command_hdr *cmd = (void *)(fw_ptr);
+		size_t remain = fw->size - (fw_ptr - fw->data);
+
+		/* The scan starts in the image header, so it can run off the
+		 * end without reaching a command. That is not an error: stop
+		 * here and never read past the end. The payload download
+		 * validates every command from the real command offset.
+		 */
+		if (remain < sizeof(*cmd) || cmd->plen > remain - sizeof(*cmd)) {
+			bt_dev_dbg(hdev, "Version scan stopped at offset %zu",
+				   (size_t)(fw_ptr - fw->data));
+			break;
+		}
 
 		/* Each SKU has a different reset parameter to use in the
 		 * HCI_Intel_Reset command and it is embedded in the firmware
@@ -1342,6 +1354,12 @@ static bool btintel_firmware_version(struct hci_dev *hdev,
 		 */
 		if (le16_to_cpu(cmd->opcode) == CMD_WRITE_BOOT_PARAMS) {
 			struct cmd_write_boot_params *params;
+
+			if (cmd->plen < sizeof(*params)) {
+				bt_dev_dbg(hdev, "Short Write Boot Params at offset %zu",
+					   (size_t)(fw_ptr - fw->data));
+				break;
+			}
 
 			params = (void *)(fw_ptr + sizeof(*cmd));
 
