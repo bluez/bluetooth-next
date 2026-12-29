@@ -74,6 +74,15 @@ struct btintel_bpmo {
 	u8	chain_b[BTINTEL_BPMO_NUM_MODULATIONS];
 } __packed;
 
+enum btintel_fseq_download {
+	BTINTEL_FSEQ_DOWNLOAD_NOT_REQUIRED = 0x00,
+	BTINTEL_FSEQ_DOWNLOAD_REQUIRED = 0x01,
+};
+
+enum btintel_fseq_platform {
+	BTINTEL_FSEQ_PLATFORM_NVL = 0x00,
+};
+
 enum {
 	DSM_SET_WDISABLE2_DELAY = 1,
 	DSM_SET_RESET_METHOD = 3,
@@ -686,6 +695,9 @@ int btintel_parse_version_tlv(struct hci_dev *hdev,
 			      struct intel_version_tlv *version,
 			      struct sk_buff *skb)
 {
+	version->fseq_download_required = BTINTEL_FSEQ_DOWNLOAD_NOT_REQUIRED;
+	version->fseq_platform_id = BTINTEL_FSEQ_PLATFORM_NVL;
+
 	/* Consume Command Complete Status field */
 	if (!skb_pull(skb, 1))
 		return -EINVAL;
@@ -795,6 +807,35 @@ int btintel_parse_version_tlv(struct hci_dev *hdev,
 		case INTEL_TLV_PLATFORM_ID:
 			memcpy(version->platform_id, tlv->val,
 			       sizeof(version->platform_id));
+			break;
+		case INTEL_TLV_FSEQ_DOWNLOAD_REQUIRED:
+			/* FSEQ is PCIe only; ignore the TLV on other buses */
+			if (hdev->bus != HCI_PCI)
+				break;
+
+			if (tlv->len < sizeof(u8))
+				return -EINVAL;
+
+			/* Only 1 means required; treat any other value as not
+			 * required rather than failing Read Version.
+			 */
+			version->fseq_download_required =
+				tlv->val[0] == BTINTEL_FSEQ_DOWNLOAD_REQUIRED ?
+				BTINTEL_FSEQ_DOWNLOAD_REQUIRED :
+				BTINTEL_FSEQ_DOWNLOAD_NOT_REQUIRED;
+			break;
+		case INTEL_TLV_FSEQ_PLATFORM_ID:
+			if (hdev->bus != HCI_PCI)
+				break;
+
+			if (tlv->len < sizeof(u8))
+				return -EINVAL;
+
+			/* Intentionally unchecked so that IDs of future platforms
+			 * are accepted; FSEQ image selection fails if the pack has
+			 * no matching record.
+			 */
+			version->fseq_platform_id = tlv->val[0];
 			break;
 		default:
 			/* Ignore rest of information */
