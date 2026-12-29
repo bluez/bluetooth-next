@@ -1124,6 +1124,12 @@ static void __iso_sock_close(struct sock *sk)
 		break;
 
 	default:
+		/* A PA sync socket in BT_LISTEN may have been moved to
+		 * BT_CLOSED by iso_chan_del() while BIS children were still
+		 * queued on it. Those children only keep a raw parent
+		 * pointer, so drain them before the socket can be freed.
+		 */
+		iso_sock_flush_accept_q(sk);
 		sock_set_flag(sk, SOCK_ZAPPED);
 		break;
 	}
