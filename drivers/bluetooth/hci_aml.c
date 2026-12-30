@@ -909,11 +909,34 @@ static const struct aml_tci_data tci_data_w155s2 = {
 	.param_hw_reset      = BIT(8) | BIT(9) | BIT(10),
 };
 
+static const struct aml_tci_data tci_data_w165s1 = {
+	.addr_uart_mode      = 0xF7782128,
+	.addr_fw_dw_evt      = 0xF7783200,
+	.addr_rf_cfg         = 0xf6f800f4,
+	.addr_hw_reset       = 0xF6F83030,
+	.addr_iccm_base      = 0xF7080000,
+	.addr_dccm_base      = 0xF7200000,
+	.addr_add_base       = 0xF7510000,
+
+	.param_uart_clk_src  = 20000000,
+	.param_fw_dw_evt_en  = 0x03,
+	.param_fw_dw_evt_dis = 0x22222222,
+	.param_rf_ant_single = BIT(2),
+	.param_rf_ant_double = BIT(3),
+	.param_hw_reset      = 0x302C,
+};
+
 static const struct aml_device_data data_w155s2 = {
 	.is_coex = 0,
 	.fw_format = FW_FORMAT_LEGACY,
 	.rom_size = 256 * 1024,
 	.tci_data = &tci_data_w155s2
+};
+
+static const struct aml_device_data data_w165s1 = {
+	.is_coex = 0,
+	.fw_format = FW_FORMAT_EXTENDED,
+	.tci_data = &tci_data_w165s1
 };
 
 static const struct aml_device_data data_w265s2 = {
@@ -925,6 +948,7 @@ static const struct aml_device_data data_w265s2 = {
 
 static const struct of_device_id aml_bluetooth_of_match[] = {
 	{ .compatible = "amlogic,w155s2-bt", .data = &data_w155s2 },
+	{ .compatible = "amlogic,w165s1-bt", .data = &data_w165s1 },
 	{ .compatible = "amlogic,w265s2-bt", .data = &data_w265s2 },
 	{ /* sentinel */ },
 };
