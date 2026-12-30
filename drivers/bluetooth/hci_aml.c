@@ -36,39 +36,20 @@
 #define AML_BT_HCI_VENDOR_CMD			0xFC1A
 
 /* TCI operation parameter in controller chip */
-#define AML_OP_UART_MODE			0x00A30128
-#define AML_OP_EVT_ENABLE			0x00A70014
 #define AML_OP_MEM_HARD_TRANS_EN		0x00A7000C
-#define AML_OP_RF_CFG				0x00F03040
 #define AML_OP_RAM_POWER_CTR			0x00F03050
-#define AML_OP_HARDWARE_RST			0x00F03058
-#define AML_OP_ICCM_RAM_BASE			0x00000000
-#define AML_OP_DCCM_RAM_BASE			0x00D00000
 
 /* UART configuration */
 #define AML_UART_XMIT_EN			BIT(12)
 #define AML_UART_RECV_EN			BIT(13)
 #define AML_UART_TIMEOUT_INT_EN			BIT(14)
-#define AML_UART_CLK_SOURCE			40000000
-
-/* Controller event */
-#define AML_EVT_EN				BIT(24)
 
 /* RAM power control */
 #define AML_RAM_POWER_ON			(0)
 #define AML_RAM_POWER_OFF			(1)
 
-/* RF configuration */
-#define AML_RF_ANT_SINGLE			BIT(28)
-#define AML_RF_ANT_DOUBLE			BIT(29)
-
 /* Memory transaction */
 #define AML_MM_CTR_HARD_TRAS_EN			BIT(27)
-
-/* Controller reset */
-#define AML_CTR_CPU_RESET			BIT(8)
-#define AML_CTR_MAC_RESET			BIT(9)
-#define AML_CTR_PHY_RESET			BIT(10)
 
 enum {
 	FW_ICCM,
@@ -86,10 +67,30 @@ struct aml_tci_rsp {
 	u8 status;
 } __packed;
 
+struct aml_tci_data {
+	/* TCI operation addresses */
+	u32 addr_uart_mode;
+	u32 addr_fw_dw_evt;
+	u32 addr_rf_cfg;
+	u32 addr_hw_reset;
+	u32 addr_iccm_base;
+	u32 addr_dccm_base;
+	u32 addr_add_base;
+
+	/* TCI operation parameters */
+	u32 param_uart_clk_src;
+	u32 param_fw_dw_evt_en;
+	u32 param_fw_dw_evt_dis;
+	u32 param_rf_ant_single;
+	u32 param_rf_ant_double;
+	u32 param_hw_reset;
+};
+
 struct aml_device_data {
 	int iccm_offset;
 	int dccm_offset;
 	bool is_coex;
+	const struct aml_tci_data *tci_data;
 };
 
 struct aml_serdev {
@@ -169,18 +170,26 @@ exit:
 static int aml_update_chip_baudrate(struct hci_dev *hdev, u32 baud)
 {
 	u32 value;
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+	struct aml_serdev *amldev = serdev_device_get_drvdata(hu->serdev);
+	const struct aml_device_data *data = amldev->aml_dev_data;
+	const struct aml_tci_data *tci_data = data->tci_data;
 
-	value = ((AML_UART_CLK_SOURCE / baud) - 1) & 0x0FFF;
+	value = ((tci_data->param_uart_clk_src / baud) - 1) & 0x0FFF;
 	value |= AML_UART_XMIT_EN | AML_UART_RECV_EN | AML_UART_TIMEOUT_INT_EN;
 
 	return aml_send_tci_cmd(hdev, AML_TCI_CMD_UPDATE_BAUDRATE,
-				  AML_OP_UART_MODE, &value, sizeof(value));
+				  tci_data->addr_uart_mode, &value, sizeof(value));
 }
 
 static int aml_start_chip(struct hci_dev *hdev)
 {
 	u32 value = 0;
 	int ret;
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+	struct aml_serdev *amldev = serdev_device_get_drvdata(hu->serdev);
+	const struct aml_device_data *data = amldev->aml_dev_data;
+	const struct aml_tci_data *tci_data = data->tci_data;
 
 	value = AML_MM_CTR_HARD_TRAS_EN;
 	ret = aml_send_tci_cmd(hdev, AML_TCI_CMD_WRITE,
@@ -190,9 +199,9 @@ static int aml_start_chip(struct hci_dev *hdev)
 		return ret;
 
 	/* controller hardware reset */
-	value = AML_CTR_CPU_RESET | AML_CTR_MAC_RESET | AML_CTR_PHY_RESET;
+	value = tci_data->param_hw_reset;
 	ret = aml_send_tci_cmd(hdev, AML_TCI_CMD_HARDWARE_RESET,
-			       AML_OP_HARDWARE_RST,
+			       tci_data->addr_hw_reset,
 			       &value, sizeof(value));
 	return ret;
 }
@@ -204,11 +213,15 @@ static int aml_send_firmware_segment(struct hci_dev *hdev,
 				     u32 offset)
 {
 	u32 op_addr = 0;
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+	struct aml_serdev *amldev = serdev_device_get_drvdata(hu->serdev);
+	const struct aml_device_data *data = amldev->aml_dev_data;
+	const struct aml_tci_data *tci_data = data->tci_data;
 
 	if (fw_type == FW_ICCM)
-		op_addr = AML_OP_ICCM_RAM_BASE  + offset;
+		op_addr = tci_data->addr_iccm_base  + offset;
 	else if (fw_type == FW_DCCM)
-		op_addr = AML_OP_DCCM_RAM_BASE + offset;
+		op_addr = tci_data->addr_dccm_base + offset;
 
 	return aml_send_tci_cmd(hdev, AML_TCI_CMD_DOWNLOAD_BT_FW,
 			     op_addr, (u32 *)seg, seg_size);
@@ -246,6 +259,8 @@ static int aml_download_firmware(struct hci_dev *hdev, const char *fw_name)
 {
 	struct hci_uart *hu = hci_get_drvdata(hdev);
 	struct aml_serdev *amldev = serdev_device_get_drvdata(hu->serdev);
+	const struct aml_device_data *data = amldev->aml_dev_data;
+	const struct aml_tci_data *tci_data = data->tci_data;
 	const struct firmware *firmware = NULL;
 	const struct aml_fw_len *fw_len = NULL;
 	u8 *iccm_start = NULL, *dccm_start = NULL;
@@ -254,9 +269,9 @@ static int aml_download_firmware(struct hci_dev *hdev, const char *fw_name)
 	int ret = 0;
 
 	/* Enable firmware download event */
-	value = AML_EVT_EN;
+	value = tci_data->param_fw_dw_evt_en;
 	ret = aml_send_tci_cmd(hdev, AML_TCI_CMD_WRITE,
-			       AML_OP_EVT_ENABLE,
+			       tci_data->addr_fw_dw_evt,
 			       &value, sizeof(value));
 	if (ret)
 		goto exit;
@@ -319,9 +334,9 @@ static int aml_download_firmware(struct hci_dev *hdev, const char *fw_name)
 	}
 
 	/* Disable firmware download event */
-	value = 0;
+	value = tci_data->param_fw_dw_evt_dis;
 	ret = aml_send_tci_cmd(hdev, AML_TCI_CMD_WRITE,
-			       AML_OP_EVT_ENABLE,
+			       tci_data->addr_fw_dw_evt,
 			       &value, sizeof(value));
 	if (ret)
 		goto exit;
@@ -448,14 +463,18 @@ exit:
 
 static int aml_config_rf(struct hci_dev *hdev, bool is_coex)
 {
-	u32 value = AML_RF_ANT_DOUBLE;
+	struct hci_uart *hu = hci_get_drvdata(hdev);
+	struct aml_serdev *amldev = serdev_device_get_drvdata(hu->serdev);
+	const struct aml_device_data *data = amldev->aml_dev_data;
+	const struct aml_tci_data *tci_data = data->tci_data;
+	u32 value = tci_data->param_rf_ant_double;
 
 	/* Use a single antenna when co-existing with wifi */
 	if (is_coex)
-		value = AML_RF_ANT_SINGLE;
+		value = tci_data->param_rf_ant_single;
 
 	return aml_send_tci_cmd(hdev, AML_TCI_CMD_WRITE,
-				AML_OP_RF_CFG,
+				tci_data->addr_rf_cfg,
 				&value, sizeof(value));
 }
 
@@ -728,12 +747,31 @@ static void aml_serdev_shutdown(struct serdev_device *serdev)
 	aml_power_off(amldev);
 }
 
+static const struct aml_tci_data tci_data_w155s2 = {
+	.addr_uart_mode      = 0x00A30128,
+	.addr_fw_dw_evt      = 0x00A70014,
+	.addr_rf_cfg         = 0x00F03040,
+	.addr_hw_reset       = 0x00F03058,
+	.addr_iccm_base      = 0x00000000,
+	.addr_dccm_base      = 0x00D00000,
+	.addr_add_base       = 0x00000000,
+
+	.param_uart_clk_src  = 40000000,
+	.param_fw_dw_evt_en  = BIT(24),
+	.param_fw_dw_evt_dis = 0,
+	.param_rf_ant_single = BIT(28),
+	.param_rf_ant_double = BIT(29),
+	.param_hw_reset      = BIT(8) | BIT(9) | BIT(10),
+};
+
 static const struct aml_device_data data_w155s2 = {
 	.iccm_offset = 256 * 1024,
+	.tci_data = &tci_data_w155s2
 };
 
 static const struct aml_device_data data_w265s2 = {
 	.iccm_offset = 384 * 1024,
+	.tci_data = &tci_data_w155s2 /* w265s2 share the same tci data with w155s2 */
 };
 
 static const struct of_device_id aml_bluetooth_of_match[] = {
