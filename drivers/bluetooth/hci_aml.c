@@ -664,10 +664,17 @@ static int aml_power_on(struct aml_serdev *amldev)
 		return err;
 	}
 
-	gpiod_set_value_cansleep(amldev->bt_en_gpio, 1);
-
-	/* Wait 20ms for bluetooth controller power on */
+	/*
+	 * Pull BT_EN low before powering on to ensure the controller starts
+	 * from a clean reset state, in case it was left enabled previously.
+	 */
+	gpiod_set_value_cansleep(amldev->bt_en_gpio, 0);
 	msleep(20);
+
+	/* Enable the bluetooth controller and wait 20ms for it to power on */
+	gpiod_set_value_cansleep(amldev->bt_en_gpio, 1);
+	msleep(20);
+
 	return 0;
 }
 
