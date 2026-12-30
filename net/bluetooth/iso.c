@@ -1018,8 +1018,6 @@ static void iso_sock_cleanup_listen(struct sock *parent)
 {
 	BT_DBG("parent %p", parent);
 
-	iso_sock_flush_accept_q(parent);
-
 	/* If listening socket has a hcon, properly disconnect it */
 	if (iso_pi(parent)->conn && iso_pi(parent)->conn->hcon) {
 		iso_sock_disconn(parent);
@@ -1096,6 +1094,12 @@ static void iso_sock_disconn(struct sock *sk)
 static void __iso_sock_close(struct sock *sk)
 {
 	BT_DBG("sk %p state %d socket %p", sk, sk->sk_state, sk->sk_socket);
+
+	/* Children that were not accepted yet only have a raw pointer to this
+	 * socket, so drain them in every state: a PA sync socket can leave
+	 * BT_LISTEN while BIS children are still queued on it.
+	 */
+	iso_sock_flush_accept_q(sk);
 
 	switch (sk->sk_state) {
 	case BT_LISTEN:
@@ -1986,9 +1990,8 @@ static int iso_sock_recvmsg(struct socket *sock, struct msghdr *msg,
 				if (err && sk->sk_state == BT_LISTEN) {
 					/* Discard any child socket that may
 					 * have been queued while the socket
-					 * was in BT_LISTEN, as the cleanup of
-					 * BT_CONNECT2 doesn't drain the
-					 * accept queue.
+					 * was in BT_LISTEN, as it can't be
+					 * accepted in BT_CONNECT2.
 					 */
 					iso_sock_flush_accept_q(sk);
 					sk->sk_state = BT_CONNECT2;
