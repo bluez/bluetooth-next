@@ -26,6 +26,7 @@ properties:
       - enum:
           - amlogic,w155s2-bt
           - amlogic,w265s2-bt
+          - amlogic,w165s1-bt
 
   clocks:
     maxItems: 1
