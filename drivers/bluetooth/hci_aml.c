@@ -51,15 +51,28 @@
 /* Memory transaction */
 #define AML_MM_CTR_HARD_TRAS_EN			BIT(27)
 
-enum {
-	FW_ICCM,
-	FW_DCCM
+enum aml_fw_format {
+	FW_FORMAT_LEGACY,    /* 8-byte header: iccm + dccm, iccm contain both rom len & iccm len */
+	FW_FORMAT_EXTENDED,  /* 16-byte header: rom + iccm + dccm + additional */
 };
 
-struct aml_fw_len {
-	u32 iccm_len;
-	u32 dccm_len;
+enum aml_fw_type {
+	FW_ICCM,
+	FW_DCCM,
+	FW_ADD
 };
+
+struct aml_fw_len_legacy {
+	__le32 iccm_len;
+	__le32 dccm_len;
+} __packed;
+
+struct aml_fw_len_extended {
+	__le32 rom_len;
+	__le32 iccm_len;
+	__le32 dccm_len;
+	__le32 add_len;
+} __packed;
 
 struct aml_tci_rsp {
 	u8 num_cmd_packet;
@@ -87,9 +100,9 @@ struct aml_tci_data {
 };
 
 struct aml_device_data {
-	int iccm_offset;
-	int dccm_offset;
 	bool is_coex;
+	enum aml_fw_format fw_format;
+	u32 rom_size;    /* Legacy firmware only */
 	const struct aml_tci_data *tci_data;
 };
 
@@ -101,6 +114,17 @@ struct aml_serdev {
 	struct clk *lpo_clk;
 	const struct aml_device_data *aml_dev_data;
 	const char *firmware_name;
+};
+
+struct aml_fw_image {
+	const u8 *iccm;
+	u32 iccm_len;
+
+	const u8 *dccm;
+	u32 dccm_len;
+
+	const u8 *add;
+	u32 add_len;
 };
 
 struct aml_data {
@@ -206,6 +230,107 @@ static int aml_start_chip(struct hci_dev *hdev)
 	return ret;
 }
 
+static int aml_parse_fw_legacy(const struct firmware *fw,
+			       const struct aml_device_data *data,
+			       struct aml_fw_image *image)
+{
+	const struct aml_fw_len_legacy *fw_len;
+	const u8 *fw_data;
+	u32 iccm_len;
+	u32 dccm_len;
+	size_t payload_len;
+
+	if (fw->size < sizeof(*fw_len))
+		return -EINVAL;
+
+	fw_len = (const struct aml_fw_len_legacy *)fw->data;
+	fw_data = fw->data + sizeof(*fw_len);
+	payload_len = fw->size - sizeof(*fw_len);
+
+	iccm_len = le32_to_cpu(fw_len->iccm_len);
+	dccm_len = le32_to_cpu(fw_len->dccm_len);
+
+	/*
+	 * Legacy firmware layout:
+	 *   |------------|------------|
+	 *   |     4B     |     4B     |
+	 *   |------------|------------|
+	 *   | ROM | ICCM |     DCCM   |
+	 *   |------------|------------|
+	 *
+	 * iccm_len contains both ROM and ICCM length.
+	 */
+	if (data->rom_size > iccm_len)
+		return -EINVAL;
+
+	/*
+	 * Make sure the complete firmware payload fits in the
+	 * firmware image.
+	 */
+	if ((u64)iccm_len + dccm_len > payload_len)
+		return -EINVAL;
+
+	image->iccm = fw_data + data->rom_size;
+	image->iccm_len = iccm_len - data->rom_size;
+
+	image->dccm = fw_data + iccm_len;
+	image->dccm_len = dccm_len;
+
+	image->add = NULL;
+	image->add_len = 0;
+
+	return 0;
+}
+
+static int aml_parse_fw_extended(const struct firmware *fw,
+				 struct aml_fw_image *image)
+{
+	const struct aml_fw_len_extended *fw_len;
+	const u8 *fw_data;
+	u32 rom_len;
+	u32 iccm_len;
+	u32 dccm_len;
+	u32 add_len;
+	size_t payload_len;
+	u64 image_len;
+
+	if (fw->size < sizeof(*fw_len))
+		return -EINVAL;
+
+	fw_len = (const struct aml_fw_len_extended *)fw->data;
+	fw_data = fw->data + sizeof(*fw_len);
+	payload_len = fw->size - sizeof(*fw_len);
+
+	rom_len = le32_to_cpu(fw_len->rom_len);
+	iccm_len = le32_to_cpu(fw_len->iccm_len);
+	dccm_len = le32_to_cpu(fw_len->dccm_len);
+	add_len = le32_to_cpu(fw_len->add_len);
+
+	/*
+	 * Extended firmware layout:
+	 *   |------|------|------|------|
+	 *   |  4B  |  4B  |  4B  |  4B  |
+	 *   |------|------|------|------|
+	 *   | ROM  | ICCM | DCCM | ADD  |
+	 *   |------|------|------|------|
+	 */
+	image_len = (u64)rom_len + iccm_len + dccm_len + add_len;
+
+	if (image_len > payload_len)
+		return -EINVAL;
+
+	image->iccm = fw_data + rom_len;
+	image->iccm_len = iccm_len;
+
+	image->dccm = image->iccm + iccm_len;
+	image->dccm_len = dccm_len;
+
+	image->add = image->dccm + dccm_len;
+	image->add_len = add_len;
+
+	return 0;
+}
+
 static int aml_send_firmware_segment(struct hci_dev *hdev,
 				     u8 fw_type,
 				     u8 *seg,
@@ -222,6 +347,8 @@ static int aml_send_firmware_segment(struct hci_dev *hdev,
 		op_addr = tci_data->addr_iccm_base  + offset;
 	else if (fw_type == FW_DCCM)
 		op_addr = tci_data->addr_dccm_base + offset;
+	else if (fw_type == FW_ADD)
+		op_addr = tci_data->addr_add_base + offset;
 
 	return aml_send_tci_cmd(hdev, AML_TCI_CMD_DOWNLOAD_BT_FW,
 			     op_addr, (u32 *)seg, seg_size);
@@ -262,11 +389,9 @@ static int aml_download_firmware(struct hci_dev *hdev, const char *fw_name)
 	const struct aml_device_data *data = amldev->aml_dev_data;
 	const struct aml_tci_data *tci_data = data->tci_data;
 	const struct firmware *firmware = NULL;
-	const struct aml_fw_len *fw_len = NULL;
-	u8 *iccm_start = NULL, *dccm_start = NULL;
-	u32 iccm_len, dccm_len;
+	struct aml_fw_image image = { 0 };
 	u32 value = 0;
-	int ret = 0;
+	int ret;
 
 	/* Enable firmware download event */
 	value = tci_data->param_fw_dw_evt_en;
@@ -292,45 +417,60 @@ static int aml_download_firmware(struct hci_dev *hdev, const char *fw_name)
 
 	ret = request_firmware(&firmware, fw_name, &hdev->dev);
 	if (ret < 0) {
-		bt_dev_err(hdev, "Failed to load <%s>:(%d)", fw_name, ret);
+		bt_dev_err(hdev, "Failed to load <%s>: %d", fw_name, ret);
 		goto exit;
 	}
 
-	if (firmware->size < sizeof(*fw_len)) {
-		bt_dev_err(hdev, "Firmware is too small for its header");
+	switch (data->fw_format) {
+	case FW_FORMAT_LEGACY:
+		ret = aml_parse_fw_legacy(firmware, data, &image);
+		break;
+
+	case FW_FORMAT_EXTENDED:
+		ret = aml_parse_fw_extended(firmware, &image);
+		break;
+
+	default:
+		bt_dev_err(hdev, "Unsupported firmware format: %d",
+			   data->fw_format);
 		ret = -EINVAL;
+		break;
+	}
+
+	if (ret) {
+		bt_dev_err(hdev, "Failed to parse firmware <%s>: %d",
+			   fw_name, ret);
 		goto exit;
 	}
 
-	fw_len = (const struct aml_fw_len *)firmware->data;
-	if (fw_len->iccm_len < amldev->aml_dev_data->iccm_offset ||
-	    fw_len->iccm_len > firmware->size - sizeof(*fw_len) ||
-	    fw_len->dccm_len > firmware->size - sizeof(*fw_len) -
-			fw_len->iccm_len) {
-		bt_dev_err(hdev, "Invalid firmware segment lengths");
-		ret = -EINVAL;
-		goto exit;
-	}
+	bt_dev_info(hdev,
+		    "Firmware: ICCM %u, DCCM %u, ADD %u bytes",
+		    image.iccm_len, image.dccm_len, image.add_len);
 
 	/* Download ICCM */
-	iccm_start = (u8 *)(firmware->data) + sizeof(struct aml_fw_len)
-			+ amldev->aml_dev_data->iccm_offset;
-	iccm_len = fw_len->iccm_len - amldev->aml_dev_data->iccm_offset;
-	ret = aml_send_firmware(hdev, FW_ICCM, iccm_start, iccm_len,
-				amldev->aml_dev_data->iccm_offset);
+	ret = aml_send_firmware(hdev, FW_ICCM,
+				(u8 *)image.iccm, image.iccm_len, data->rom_size);
 	if (ret) {
-		bt_dev_err(hdev, "Failed to send FW_ICCM (%d)", ret);
+		bt_dev_err(hdev, "Failed to send FW_ICCM: %d", ret);
 		goto exit;
 	}
 
 	/* Download DCCM */
-	dccm_start = (u8 *)(firmware->data) + sizeof(struct aml_fw_len) + fw_len->iccm_len;
-	dccm_len = fw_len->dccm_len;
-	ret = aml_send_firmware(hdev, FW_DCCM, dccm_start, dccm_len,
-				amldev->aml_dev_data->dccm_offset);
+	ret = aml_send_firmware(hdev, FW_DCCM,
+				(u8 *)image.dccm, image.dccm_len, 0);
 	if (ret) {
-		bt_dev_err(hdev, "Failed to send FW_DCCM (%d)", ret);
+		bt_dev_err(hdev, "Failed to send FW_DCCM: %d", ret);
 		goto exit;
+	}
+
+	/* Download additional area */
+	if (image.add_len) {
+		ret = aml_send_firmware(hdev, FW_ADD,
+					(u8 *)image.add, image.add_len, 0);
+		if (ret) {
+			bt_dev_err(hdev, "Failed to send FW_ADD: %d", ret);
+			goto exit;
+		}
 	}
 
 	/* Disable firmware download event */
@@ -338,8 +478,6 @@ static int aml_download_firmware(struct hci_dev *hdev, const char *fw_name)
 	ret = aml_send_tci_cmd(hdev, AML_TCI_CMD_WRITE,
 			       tci_data->addr_fw_dw_evt,
 			       &value, sizeof(value));
-	if (ret)
-		goto exit;
 
 exit:
 	release_firmware(firmware);
@@ -765,13 +903,17 @@ static const struct aml_tci_data tci_data_w155s2 = {
 };
 
 static const struct aml_device_data data_w155s2 = {
-	.iccm_offset = 256 * 1024,
+	.is_coex = 0,
+	.fw_format = FW_FORMAT_LEGACY,
+	.rom_size = 256 * 1024,
 	.tci_data = &tci_data_w155s2
 };
 
 static const struct aml_device_data data_w265s2 = {
-	.iccm_offset = 384 * 1024,
-	.tci_data = &tci_data_w155s2 /* w265s2 share the same tci data with w155s2 */
+	.is_coex = 0,
+	.fw_format = FW_FORMAT_LEGACY,
+	.rom_size = 384 * 1024,
+	.tci_data = &tci_data_w155s2  /* w265s2 share the same tci data with w155s2 */
 };
 
 static const struct of_device_id aml_bluetooth_of_match[] = {
