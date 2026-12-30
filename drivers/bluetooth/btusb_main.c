@@ -4445,10 +4445,13 @@ static int btusb_probe(struct usb_interface *intf,
 		struct usb_device *udev = interface_to_usbdev(intf);
 
 		/* Old firmware would otherwise let ath3k driver load
-		 * patch and sysconfig files
+		 * patch and sysconfig files. The other interfaces are
+		 * claimed with the first, and are not asked: ath3k may
+		 * have just loaded the firmware, and the device then
+		 * answers nothing until it reconnects.
 		 */
 		if (le16_to_cpu(udev->descriptor.bcdDevice) <= 0x0001 &&
-		    !btusb_qca_need_patch(udev))
+		    (ifnum_base || !btusb_qca_need_patch(udev)))
 			return -ENODEV;
 	}
 
