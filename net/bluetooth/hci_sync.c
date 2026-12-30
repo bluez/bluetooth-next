@@ -437,6 +437,8 @@ _return:
 static int hci_le_set_scan_enable_sync(struct hci_dev *hdev, u8 val,
 				       u8 filter_dup);
 
+static int hci_resume_advertising_sync(struct hci_dev *hdev);
+
 static int reenable_adv_sync(struct hci_dev *hdev, void *data)
 {
 	bt_dev_dbg(hdev, "");
@@ -444,6 +446,13 @@ static int reenable_adv_sync(struct hci_dev *hdev, void *data)
 	if (!hci_dev_test_flag(hdev, HCI_ADVERTISING) &&
 	    list_empty(&hdev->adv_instances))
 		return 0;
+
+	/* While the advertising is paused, pa_train_keeps() leaves the set of
+	 * the train of a PA socket disabled. End the pause: the scan is over.
+	 */
+	if (hdev->advertising_paused &&
+	    hci_dev_test_flag(hdev, HCI_LE_PA_TRAIN))
+		return hci_resume_advertising_sync(hdev);
 
 	if (hdev->cur_adv_instance) {
 		return hci_schedule_adv_instance_sync(hdev,
@@ -1395,6 +1404,10 @@ static int hci_set_ext_adv_data_sync(struct hci_dev *hdev, u8 instance)
 	struct adv_info *adv = NULL;
 	int err;
 
+	/* Left as it is for the train of a PA socket */
+	if (pa_train_keeps(hdev, instance, PA_ADV_DATA))
+		return 0;
+
 	if (instance) {
 		hci_dev_lock(hdev);
 
@@ -1498,6 +1511,10 @@ int hci_setup_ext_adv_instance_sync(struct hci_dev *hdev, u8 instance)
 	int err;
 	struct adv_info *adv;
 	bool secondary_adv;
+
+	/* Left as it is for the train of a PA socket */
+	if (pa_train_keeps(hdev, instance, PA_ADV_SETUP))
+		return 0;
 
 	/* Updating parameters of an active instance will return a
 	 * Command Disallowed error, so disable it before taking a snapshot.
@@ -1661,6 +1678,10 @@ static int hci_set_ext_scan_rsp_data_sync(struct hci_dev *hdev, u8 instance)
 	struct adv_info *adv = NULL;
 	int err;
 
+	/* Left as it is for the train of a PA socket */
+	if (pa_train_keeps(hdev, instance, PA_ADV_DATA))
+		return 0;
+
 	if (instance) {
 		hci_dev_lock(hdev);
 
@@ -1753,6 +1774,10 @@ int hci_enable_ext_advertising_sync(struct hci_dev *hdev, u8 instance)
 	u8 data[sizeof(*cp) + sizeof(*set) * 1];
 	u8 handle = instance;
 	u32 duration = 0;
+
+	/* Left as it is for the train of a PA socket */
+	if (pa_train_keeps(hdev, instance, PA_ADV_ENABLE))
+		return 0;
 
 	if (instance > 0) {
 		struct adv_info *adv;
@@ -1900,7 +1925,7 @@ static int hci_set_per_adv_params_sync(struct hci_dev *hdev, u8 instance,
 				     sizeof(cp), &cp, HCI_CMD_TIMEOUT);
 }
 
-static int hci_set_per_adv_data_sync(struct hci_dev *hdev, u8 instance)
+int hci_set_per_adv_data_sync(struct hci_dev *hdev, u8 instance)
 	__context_unsafe(/* conditional locking */)
 {
 	DEFINE_FLEX(struct hci_cp_le_set_per_adv_data, pdu, data, length,
@@ -2122,6 +2147,154 @@ fail:
 	}
 
 	return err;
+}
+
+/* A command which was cancelled or has timed out may still be run */
+static bool hci_cmd_result_unknown(int err)
+{
+	return err == -ECANCELED || err == -EHOSTDOWN || err == -ETIMEDOUT ||
+	       err == -EINTR;
+}
+
+/* An enable command has failed with @err. If it was cancelled or has timed
+ * out, the controller may run it all the same, and its completion may come
+ * too late: what it enables counts as enabled then, so that the end of the
+ * train disables it, and what runs before that pauses the advertising.
+ * Not after a reset, in which the controller has lost the set.
+ */
+static void hci_adv_enable_failed(struct hci_dev *hdev, u8 instance, int err,
+				  bool periodic)
+{
+	struct adv_info *adv;
+
+	if (!hci_cmd_result_unknown(err))
+		return;
+
+	hci_dev_lock(hdev);
+
+	adv = hci_find_adv_instance(hdev, instance);
+	if (hci_dev_test_flag(hdev, HCI_LE_PA_TRAIN_LOST))
+		adv = NULL;
+
+	if (adv && periodic) {
+		adv->periodic_enabled = true;
+	} else if (adv) {
+		adv->enabled = true;
+		hci_dev_set_flag(hdev, HCI_LE_ADV);
+	}
+
+	hci_dev_unlock(hdev);
+}
+
+/* Start the train of a PA socket on @instance, which has been added: with
+ * LE Set Periodic Advertising Parameters [v2] if it has subevents.
+ *
+ * Nothing else advertises by the settings, but an advertising set may be
+ * enabled all the same: set 0x00 after Set Advertising was turned off during
+ * a connection or a discovery, which only clears the setting, or after a
+ * restart of the advertising which has run just before, or the set of an
+ * instance which MGMT has dropped without a command. All sets are disabled
+ * first. HCI_LE_ADV_0 would keep HCI_LE_ADV set once the train ends.
+ *
+ * Periodic advertising is enabled first and starts with the advertising set.
+ * Enabled after it, the first advertising packet may not point to the train
+ * yet, and a scanner which filters duplicates does not look at a later one.
+ */
+int hci_start_pa_train_sync(struct hci_dev *hdev, u8 instance,
+			    struct hci_cp_le_set_per_adv_params_v2 *cp)
+{
+	int err;
+
+	err = hci_disable_ext_adv_instance_sync(hdev, 0x00);
+	if (err)
+		return err;
+
+	hci_dev_clear_flag(hdev, HCI_LE_ADV_0);
+
+	err = hci_setup_ext_adv_instance_sync(hdev, instance);
+	if (err)
+		return err;
+
+	/* close() or a reset has ended the train meanwhile, and its removal is
+	 * queued. If close() comes later, that disables what is enabled here,
+	 * and after a reset the controller refuses the next command.
+	 */
+	if (!pa_train_has_sock(hdev))
+		return -ECANCELED;
+
+	if (cp->num_subevents) {
+		cp->handle = hci_adv_instance_handle(hdev, instance);
+
+		err = __hci_cmd_sync_status(hdev,
+					    HCI_OP_LE_SET_PER_ADV_PARAMS_V2,
+					    sizeof(*cp), cp, HCI_CMD_TIMEOUT);
+	} else {
+		err = hci_set_per_adv_params_sync(hdev, instance,
+						  le16_to_cpu(cp->min_interval),
+						  le16_to_cpu(cp->max_interval));
+		if (!err)
+			err = hci_set_per_adv_data_sync(hdev, instance);
+	}
+	if (err)
+		return err;
+
+	err = hci_enable_per_advertising_sync(hdev, instance);
+	if (err) {
+		hci_adv_enable_failed(hdev, instance, err, true);
+		return err;
+	}
+
+	err = hci_enable_ext_advertising_sync(hdev, instance);
+	if (err)
+		hci_adv_enable_failed(hdev, instance, err, false);
+
+	return err;
+}
+
+/* The answer to LE Periodic Advertising Subevent Data Request: the data of
+ * num_subevents subevents of the train of an instance, as entries of struct
+ * hci_le_per_adv_subevent_data, len octets in all.
+ */
+int hci_set_per_adv_subevent_data_sync(struct hci_dev *hdev, u8 instance,
+				       u8 num_subevents, const void *subevents,
+				       u8 len)
+{
+	DEFINE_RAW_FLEX(struct hci_cp_le_set_per_adv_subevent_data, cp,
+			subevents, HCI_MAX_PER_ADV_SUBEVENT_DATA_LEN);
+	struct adv_info *adv;
+	struct sk_buff *skb;
+
+	if (len > HCI_MAX_PER_ADV_SUBEVENT_DATA_LEN)
+		return -EINVAL;
+
+	hci_dev_lock(hdev);
+
+	adv = hci_find_adv_instance(hdev, instance);
+	if (adv)
+		cp->handle = adv->handle;
+
+	hci_dev_unlock(hdev);
+
+	/* The train has ended since the data was queued */
+	if (!adv)
+		return 0;
+
+	cp->num_subevents = num_subevents;
+	memcpy(cp->subevents, subevents, len);
+
+	/* The controller refuses data which is late or which it has not
+	 * asked for. That is no failure of the controller, so the command is
+	 * sent without the error message of __hci_cmd_sync_status().
+	 */
+	skb = __hci_cmd_sync(hdev, HCI_OP_LE_SET_PER_ADV_SUBEVENT_DATA,
+			     struct_size(cp, subevents, len), cp,
+			     HCI_CMD_TIMEOUT);
+	if (IS_ERR(skb))
+		return PTR_ERR(skb);
+
+	kfree_skb(skb);
+
+	return 0;
 }
 
 static int hci_start_adv_sync(struct hci_dev *hdev, u8 instance)
@@ -3045,9 +3218,13 @@ static int hci_resume_advertising_sync(struct hci_dev *hdev)
 			if (!err)
 				continue;
 
-			/* If the instance cannot be resumed remove it */
-			hci_remove_ext_adv_instance_sync(hdev, ids[i],
-							 NULL);
+			/* If the instance cannot be resumed remove it, or
+			 * end the train of a PA socket if it is its set.
+			 */
+			if (!pa_train_end_set(hdev, ids[i],
+					      hci_cmd_result_unknown(err)))
+				hci_remove_ext_adv_instance_sync(hdev, ids[i],
+								 NULL);
 		}
 
 		/* If current advertising instance is set to instance 0x00
@@ -5006,6 +5183,12 @@ static int hci_le_set_event_mask_sync(struct hci_dev *hdev)
 	if (ll_ext_feature_capable(hdev))
 		events[5] |= BIT(2);
 
+	/* Sent for the train of a PA socket which has subevents */
+	if (pawr_adv_capable(hdev)) {
+		events[4] |= 0x40;	/* LE PA Subevent Data Request */
+		events[4] |= 0x80;	/* LE PA Response Report */
+	}
+
 	if (le_cs_capable(hdev)) {
 		/* Channel Sounding events */
 		events[5] |= 0x08;	/* LE CS Read Remote Supported Cap Complete event */
@@ -6331,6 +6514,9 @@ int hci_dev_close_sync(struct hci_dev *hdev)
 	 */
 	drain_workqueue(hdev->workqueue);
 
+	/* The train of a PA socket ends with the controller */
+	pa_train_drop(hdev);
+
 	hci_dev_lock(hdev);
 
 	hci_discovery_set_state(hdev, DISCOVERY_STOPPED);
@@ -6778,6 +6964,7 @@ static int hci_disconnect_all_sync(struct hci_dev *hdev, u8 reason)
 
 /* This function perform power off HCI command sequence as follows:
  *
+ * End the train of a PA socket
  * Clear Advertising
  * Stop Discovery
  * Disconnect all connections
@@ -6799,6 +6986,9 @@ static int hci_power_off_sync(struct hci_dev *hdev)
 		if (err)
 			goto out;
 	}
+
+	/* The train of a PA socket ends before the sets are cleared */
+	pa_train_end_sync(hdev, HCI_ERROR_REMOTE_POWER_OFF);
 
 	err = hci_clear_adv_sync(hdev, NULL, false);
 	if (err)
@@ -7249,6 +7439,7 @@ static int hci_pause_scan_sync(struct hci_dev *hdev)
 
 /* This function performs the HCI suspend procedures in the follow order:
  *
+ * End the train of a PA socket
  * Pause discovery (active scanning/inquiry)
  * Pause Directed Advertising/Advertising
  * Pause Scanning (passive scanning in case discovery was not active)
@@ -7270,6 +7461,9 @@ int hci_suspend_sync(struct hci_dev *hdev)
 
 	/* Mark device as suspended */
 	hdev->suspended = true;
+
+	/* The train of a PA socket ends before the controller sleeps */
+	pa_train_end_sync(hdev, HCI_ERROR_REMOTE_POWER_OFF);
 
 	/* Pause discovery if not already stopped */
 	hci_pause_discovery_sync(hdev);
@@ -7626,11 +7820,14 @@ static int hci_le_create_conn_sync(struct hci_dev *hdev, void *data)
 	/* If requested to connect as peripheral use directed advertising */
 	if (conn->role == HCI_ROLE_SLAVE) {
 		/* If we're active scanning and simultaneous roles is not
-		 * enabled simply reject the attempt.
+		 * enabled simply reject the attempt. The same if a PA socket
+		 * has a train: nothing else advertises next to it, and the
+		 * timeout of the attempt would disable its set.
 		 */
-		if (hci_dev_test_flag(hdev, HCI_LE_SCAN) &&
-		    hdev->le_scan_type == LE_SCAN_ACTIVE &&
-		    !hci_dev_test_flag(hdev, HCI_LE_SIMULTANEOUS_ROLES)) {
+		if ((hci_dev_test_flag(hdev, HCI_LE_SCAN) &&
+		     hdev->le_scan_type == LE_SCAN_ACTIVE &&
+		     !hci_dev_test_flag(hdev, HCI_LE_SIMULTANEOUS_ROLES)) ||
+		    pa_train_keeps(hdev, 0x00, PA_ADV_ENABLE)) {
 			conn->state = BT_OPEN;
 			hci_abort_conn_sync(hdev, conn,
 					    HCI_ERROR_REJ_LIMITED_RESOURCES);
