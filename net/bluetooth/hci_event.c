@@ -300,6 +300,9 @@ static u8 hci_cc_reset(struct hci_dev *hdev, void *data, struct sk_buff *skb)
 	hci_dev_lock(hdev);
 	hci_bdaddr_list_clear(&hdev->le_accept_list);
 	hci_bdaddr_list_clear(&hdev->le_resolv_list);
+
+	/* The train of a PA socket ends with the advertising sets */
+	pa_train_reset(hdev);
 	hci_dev_unlock(hdev);
 
 	return rp->status;
@@ -6752,8 +6755,14 @@ static void hci_le_ext_adv_term_evt(struct hci_dev *hdev, void *data,
 		if (!adv)
 			goto unlock;
 
-		/* Remove advertising as it has been terminated */
 		instance = adv->instance;
+		adv->enabled = false;
+
+		/* The train of a PA socket ends, which removes its set */
+		if (pa_train_terminated(hdev, instance))
+			goto unlock;
+
+		/* Remove advertising as it has been terminated */
 		hci_free_adv_instance(hdev, adv);
 		mgmt_advertising_removed(NULL, hdev, instance);
 
