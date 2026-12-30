@@ -420,14 +420,6 @@ static void ps_start_timer(struct btnxpuart_dev *nxpdev)
 		cancel_work_sync(&psdata->work);
 }
 
-static void ps_cancel_timer(struct btnxpuart_dev *nxpdev)
-{
-	struct ps_data *psdata = &nxpdev->psdata;
-
-	flush_work(&psdata->work);
-	timer_shutdown_sync(&psdata->ps_timer);
-}
-
 static void ps_control(struct hci_dev *hdev, u8 ps_state)
 {
 	struct btnxpuart_dev *nxpdev = hci_get_drvdata(hdev);
@@ -551,10 +543,13 @@ static int ps_setup(struct hci_dev *hdev)
 						NULL, ps_host_wakeup_irq_handler,
 						IRQF_ONESHOT,
 						dev_name(&serdev->dev), nxpdev);
-		if (ret)
+		if (ret) {
 			bt_dev_info(hdev, "error setting wakeup IRQ handler, ignoring\n");
-		disable_irq(psdata->irq_handler);
-		device_init_wakeup(&serdev->dev, true);
+			psdata->wakeup_source = false;
+		} else {
+			disable_irq(psdata->irq_handler);
+			device_init_wakeup(&serdev->dev, true);
+		}
 	}
 
 	psdata->hdev = hdev;
@@ -585,17 +580,10 @@ static bool ps_wakeup(struct btnxpuart_dev *nxpdev)
 static void ps_cleanup(struct btnxpuart_dev *nxpdev)
 {
 	struct ps_data *psdata = &nxpdev->psdata;
-	u8 ps_state;
 
-	mutex_lock(&psdata->ps_lock);
-	ps_state = psdata->ps_state;
-	mutex_unlock(&psdata->ps_lock);
-
-	if (ps_state != PS_STATE_AWAKE)
-		ps_control(psdata->hdev, PS_STATE_AWAKE);
-
-	ps_cancel_timer(nxpdev);
-	cancel_work_sync(&psdata->work);
+	timer_shutdown_sync(&psdata->ps_timer);
+	disable_work_sync(&psdata->work);
+	disable_work_sync(&nxpdev->tx_work);
 	mutex_destroy(&psdata->ps_lock);
 }
 
@@ -1992,8 +1980,12 @@ static void nxp_serdev_remove(struct serdev_device *serdev)
 		}
 	}
 
-	ps_cleanup(nxpdev);
+	ps_control(hdev, PS_STATE_AWAKE);
 	hci_unregister_dev(hdev);
+	if (nxpdev->psdata.wakeup_source)
+		devm_free_irq(&serdev->dev, nxpdev->psdata.irq_handler,
+			      nxpdev);
+	ps_cleanup(nxpdev);
 	reset_control_assert(nxpdev->pdn);
 	if (nxpdev->pwrseq)
 		pwrseq_put(nxpdev->pwrseq);
