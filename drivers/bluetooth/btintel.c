@@ -4089,9 +4089,14 @@ int btintel_bootloader_setup_tlv(struct hci_dev *hdev,
 
 	/* New unlocker flow (Scorpius Peak onwards):
 	 * Boot ROM -> IML -> unlocker.sfi -> OPFW
+	 *
+	 * The unlocker can only be loaded while the controller is in IML. If
+	 * setup started in IML, the boot above has already brought up the
+	 * operational firmware.
 	 */
 	if (hw_variant >= BTINTEL_HWID_SCP &&
-	    ver->api_lock && ver->unlock_policy == 1) {
+	    ver->api_lock && ver->unlock_policy == 1 &&
+	    ver->img_type == BTINTEL_IMG_IML) {
 		err = btintel_try_load_unlocker(hdev, ver);
 		if (err)
 			return err;
