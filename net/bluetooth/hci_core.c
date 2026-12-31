@@ -28,6 +28,7 @@
 #include <linux/crypto.h>
 #include <linux/kcov.h>
 #include <linux/property.h>
+#include <linux/string.h>
 #include <linux/suspend.h>
 #include <linux/wait.h>
 #include <linux/unaligned.h>
@@ -2732,8 +2733,16 @@ EXPORT_SYMBOL(hci_alloc_dev_priv);
 /* Free HCI device */
 void hci_free_dev(struct hci_dev *hdev)
 {
+	bool unreg = hci_dev_test_flag(hdev, HCI_UNREGISTER);
+
 	/* will free via device release */
 	put_device(&hdev->dev);
+
+	/* Preserve synchronous teardown for the common case where no lingering
+	 * socket or connection outlives hci_unregister_dev().
+	 */
+	if (unreg)
+		hci_flush_release_wq();
 }
 EXPORT_SYMBOL(hci_free_dev);
 
@@ -2755,7 +2764,7 @@ int hci_register_dev(struct hci_dev *hdev)
 		return error;
 	}
 
-	hdev->name = dev_name(&hdev->dev);
+	strscpy(hdev->name, dev_name(&hdev->dev), sizeof(hdev->name));
 	hdev->id = id;
 
 	BT_DBG("%p name %s bus %d", hdev, hdev->name, hdev->bus);
