@@ -4260,6 +4260,7 @@ int btintel_bootloader_setup_tlv(struct hci_dev *hdev,
 	struct btintel_data *data = hci_get_priv(hdev);
 	u8 hw_variant = INTEL_HW_VARIANT(ver->cnvi_bt);
 	bool top_reset = btintel_test_flag(hdev, INTEL_TOP_RESET);
+	bool unlocker_loaded = btintel_test_flag(hdev, INTEL_UNLOCKER_LOADED);
 
 	bt_dev_dbg(hdev, "");
 
@@ -4279,6 +4280,14 @@ int btintel_bootloader_setup_tlv(struct hci_dev *hdev,
 	if (top_reset)
 		btintel_set_flag(hdev, INTEL_TOP_RESET);
 
+	/* A retry that finds the controller still in IML hasn't lost an
+	 * unlocker loaded by an earlier attempt, so keep the flag. In any
+	 * other state it is cleared as before, so the unlocker is loaded
+	 * again if needed.
+	 */
+	if (unlocker_loaded && ver->img_type == BTINTEL_IMG_IML)
+		btintel_set_flag(hdev, INTEL_UNLOCKER_LOADED);
+
 	if (top_reset && ver->img_type != BTINTEL_IMG_BOOTLOADER) {
 		bt_dev_warn(hdev, "TOP reset needs the bootloader, doing PLDR");
 		return -EALREADY;
@@ -4297,6 +4306,10 @@ int btintel_bootloader_setup_tlv(struct hci_dev *hdev,
 	 * Skip the unlocker check when the controller is already running
 	 * operational firmware (can happen on USB); the unlocker flow is
 	 * only meaningful from the bootloader stage.
+	 *
+	 * This flow is as it was before FSEQ support, so it deliberately
+	 * doesn't test INTEL_UNLOCKER_LOADED: a retry that starts in IML
+	 * behaves as it always did.
 	 */
 	if (ver->img_type != BTINTEL_IMG_OP &&
 	    ver->api_lock && ver->unlock_policy == 0) {
@@ -4312,6 +4325,32 @@ int btintel_bootloader_setup_tlv(struct hci_dev *hdev,
 		default:
 			break;
 		}
+	}
+
+	/* A previous setup attempt may have failed at the FSEQ stage and left
+	 * the controller in IML. FSEQ must still run before operational
+	 * firmware is prepared, so handle it here for that initial state.
+	 * The unlocker must be loaded before FSEQ. The legacy flow above has
+	 * done that already; otherwise load it first unless an earlier attempt
+	 * already did.
+	 *
+	 * Without FSEQ, or on USB, a retry that starts in IML loads no
+	 * unlocker, as the controller is running the operational firmware by
+	 * the time the unlocker flow below is reached.
+	 */
+	if (hdev->bus == HCI_PCI && ver->img_type == BTINTEL_IMG_IML &&
+	    ver->fseq_download_required == BTINTEL_FSEQ_DOWNLOAD_REQUIRED) {
+		if (hw_variant >= BTINTEL_HWID_SCP &&
+		    ver->api_lock && ver->unlock_policy == 1 &&
+		    !btintel_test_flag(hdev, INTEL_UNLOCKER_LOADED)) {
+			err = btintel_try_load_unlocker(hdev, ver);
+			if (err)
+				return err;
+		}
+
+		err = btintel_download_fseq(hdev, ver);
+		if (err)
+			return err;
 	}
 
 	err = btintel_prepare_fw_download_tlv(hdev, ver, &boot_param);
@@ -4337,12 +4376,13 @@ int btintel_bootloader_setup_tlv(struct hci_dev *hdev,
 		return err;
 	}
 
-	/* New unlocker flow (Scorpius Peak onwards):
+	/* Unlocker flow (Scorpius Peak onwards):
 	 * Boot ROM -> IML -> unlocker.sfi -> OPFW
 	 *
 	 * The unlocker can only be loaded while the controller is in IML. If
 	 * setup started in IML, the boot above has already brought up the
-	 * operational firmware.
+	 * operational firmware. When FSEQ is required, the unlocker was
+	 * loaded before it.
 	 */
 	if (hw_variant >= BTINTEL_HWID_SCP &&
 	    ver->api_lock && ver->unlock_policy == 1 &&
@@ -4355,7 +4395,8 @@ int btintel_bootloader_setup_tlv(struct hci_dev *hdev,
 	/* IML download is common to all controllers. Whether FSEQ is required is
 	 * reported only by the Read Version after IML boot, so check it here,
 	 * before downloading operational firmware. FSEQ applies to PCIe only;
-	 * USB setup is unchanged.
+	 * USB setup is unchanged. It was already handled above if setup started
+	 * in IML, in which case the controller is no longer in IML here.
 	 */
 	if (hdev->bus == HCI_PCI && ver->img_type == BTINTEL_IMG_IML &&
 	    ver->fseq_download_required == BTINTEL_FSEQ_DOWNLOAD_REQUIRED) {
