@@ -192,6 +192,14 @@ struct btintel_pcie_fwtrigger_evt {
 	__le16	reserved2;
 } __packed;
 
+#define BTINTEL_FSEQ_EXECUTED_EVENT	0x07
+
+struct btintel_pcie_fseq_executed_evt {
+	u8	evt_id;
+	u8	result;
+	__le32	version;
+} __packed;
+
 static LIST_HEAD(btintel_pcie_recovery_list);
 static struct workqueue_struct *btintel_pcie_reset_wq;
 static DEFINE_SPINLOCK(btintel_pcie_recovery_lock);
@@ -2994,6 +3002,38 @@ static void btintel_pcie_msix_tx_handle(struct btintel_pcie_data *data)
 	}
 }
 
+static void btintel_pcie_fseq_executed(struct hci_dev *hdev, struct sk_buff *skb)
+{
+	const struct btintel_pcie_fseq_executed_evt *evt;
+	struct btintel_data *data = hci_get_priv(hdev);
+	struct hci_event_hdr *hdr = (void *)skb->data;
+	u8 result = BTINTEL_FSEQ_EXECUTED_FAILURE;
+	u32 version = 0;
+
+	evt = (void *)(skb->data + HCI_EVENT_HDR_SIZE);
+
+	if (skb->len != HCI_EVENT_HDR_SIZE + sizeof(*evt) ||
+	    hdr->plen != sizeof(*evt)) {
+		bt_dev_err(hdev, "Invalid FSEQ executed event length %u",
+			   skb->len);
+	} else {
+		result = evt->result;
+		version = le32_to_cpu(evt->version);
+		if (result > BTINTEL_FSEQ_EXECUTED_FAILURE) {
+			bt_dev_err(hdev,
+				   "Invalid FSEQ executed result 0x%02x",
+				   result);
+			result = BTINTEL_FSEQ_EXECUTED_FAILURE;
+		}
+	}
+
+	WRITE_ONCE(data->fseq_exec_result, result);
+	WRITE_ONCE(data->fseq_version, version);
+
+	if (btintel_test_and_clear_flag(hdev, INTEL_FSEQ_EXECUTING))
+		btintel_wake_up_flag(hdev, INTEL_FSEQ_EXECUTING);
+}
+
 static int btintel_pcie_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 {
 	struct hci_event_hdr *hdr = (void *)skb->data;
@@ -3006,6 +3046,13 @@ static int btintel_pcie_recv_event(struct hci_dev *hdev, struct sk_buff *skb)
 
 		if (btintel_test_flag(hdev, INTEL_BOOTLOADER)) {
 			switch (skb->data[2]) {
+			case BTINTEL_FSEQ_EXECUTED_EVENT:
+				if (btintel_test_flag(hdev, INTEL_FSEQ_EXECUTING)) {
+					btintel_pcie_fseq_executed(hdev, skb);
+					kfree_skb(skb);
+					return 0;
+				}
+				break;
 			case 0x02:
 				/* When switching to the operational firmware
 				 * the device sends a vendor specific event
