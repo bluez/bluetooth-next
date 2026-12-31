@@ -6776,8 +6776,53 @@ static int hci_disconnect_all_sync(struct hci_dev *hdev, u8 reason)
 	return 0;
 }
 
+/* Terminate the BIGs and disable periodic advertising before the advertising
+ * sets are cleared: LE Clear Advertising Sets is refused while periodic
+ * advertising is enabled on a set. terminate_big_sync() does it when the last
+ * BIS of a BIG is closed, but it is queued then, behind the power off.
+ */
+static void hci_terminate_bigs_sync(struct hci_dev *hdev)
+{
+	struct hci_conn *conn;
+	unsigned int instance;
+	u8 big;
+
+	while (1) {
+		big = BT_ISO_QOS_BIG_UNSET;
+
+		rcu_read_lock();
+
+		list_for_each_entry_rcu(conn, &hdev->conn_hash.list, list) {
+			if (conn->type != BIS_LINK ||
+			    conn->role != HCI_ROLE_MASTER ||
+			    !test_bit(HCI_CONN_BIG_CREATED, conn->flags))
+				continue;
+
+			if (big == BT_ISO_QOS_BIG_UNSET)
+				big = conn->iso_qos.bcast.big;
+
+			/* Leave nothing to terminate to terminate_big_sync() */
+			if (conn->iso_qos.bcast.big == big)
+				clear_bit(HCI_CONN_BIG_CREATED, conn->flags);
+		}
+
+		rcu_read_unlock();
+
+		if (big == BT_ISO_QOS_BIG_UNSET)
+			break;
+
+		hci_le_terminate_big_sync(hdev, big, HCI_ERROR_LOCAL_HOST_TERM);
+	}
+
+	/* Does nothing for an instance without periodic advertising */
+	for (instance = 1; instance <= hdev->le_num_of_adv_sets + 1; instance++)
+		hci_disable_per_advertising_sync(hdev, instance);
+}
+
 /* This function perform power off HCI command sequence as follows:
  *
+ * Terminate BIGs
+ * Disable Periodic Advertising
  * Clear Advertising
  * Stop Discovery
  * Disconnect all connections
@@ -6799,6 +6844,8 @@ static int hci_power_off_sync(struct hci_dev *hdev)
 		if (err)
 			goto out;
 	}
+
+	hci_terminate_bigs_sync(hdev);
 
 	err = hci_clear_adv_sync(hdev, NULL, false);
 	if (err)
