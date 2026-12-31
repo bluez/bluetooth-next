@@ -1547,7 +1547,7 @@ static int l2cap_sock_shutdown(struct socket *sock, int how)
 	/* prevent chan structure from being freed whilst unlocked */
 	chan = l2cap_chan_hold_unless_zero(l2cap_pi(sk)->chan);
 	if (!chan)
-		goto shutdown_already;
+		goto shutdown_put_sock;
 
 	BT_DBG("chan %p state %s", chan, state_to_string(chan->state));
 
@@ -1587,6 +1587,7 @@ static int l2cap_sock_shutdown(struct socket *sock, int how)
 
 shutdown_matched:
 	l2cap_chan_put(chan);
+shutdown_put_sock:
 	sock_put(sk);
 
 shutdown_already:
