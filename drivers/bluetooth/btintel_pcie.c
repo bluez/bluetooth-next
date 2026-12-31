@@ -5161,6 +5161,15 @@ static int btintel_pcie_setup(struct hci_dev *hdev)
 		btintel_pcie_dump_debug_registers(hdev);
 		btintel_pcie_disable_interrupts(data);
 		btintel_pcie_synchronize_irqs(data);
+		/* Drop events of the failed attempt, e.g. a late command
+		 * complete, so they cannot complete a command of the retry.
+		 * Purge first so that a running rx_work finds nothing left to
+		 * deliver once it is waited for, and again afterwards for an
+		 * event queued in between, whose work was just cancelled.
+		 */
+		skb_queue_purge(&data->rx_skb_q);
+		cancel_work_sync(&data->rx_work);
+		skb_queue_purge(&data->rx_skb_q);
 		err = btintel_pcie_reset_bt(data);
 		if (err) {
 			bt_dev_err(hdev, "Failed to do shr reset: %d", err);
