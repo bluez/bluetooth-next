@@ -1439,8 +1439,49 @@ static int btintel_download_fw_tlv(struct hci_dev *hdev,
 				   const struct firmware *fw, u32 *boot_param,
 				   u8 hw_variant, u8 sbe_type)
 {
-	int err;
 	u32 css_header_ver;
+	size_t hdr_len;
+	int err;
+
+	/* iBT hardware variants 0x0b, 0x0c, 0x11, 0x12, 0x13, 0x14 support
+	 * only RSA secure boot engine. Hence, the corresponding sfi file will
+	 * have RSA header of 644 bytes followed by Command Buffer.
+	 *
+	 * iBT hardware variants 0x17, 0x18 onwards support both RSA and ECDSA
+	 * secure boot engine. As a result, the corresponding sfi file will
+	 * have RSA header of 644, ECDSA header of 320 bytes followed by
+	 * Command Buffer.
+	 *
+	 * CSS Header byte positions 0x08 to 0x0B represent the CSS Header
+	 * version: RSA(0x00010000) , ECDSA (0x00020000) , HYBRID (0x00069700)
+	 *
+	 * Validate the image before anything parses its contents.
+	 */
+	if (fw->size < CSS_HEADER_OFFSET + sizeof(u32)) {
+		bt_dev_err(hdev, "Firmware too small (%zu bytes)", fw->size);
+		return -EBADF;
+	}
+
+	css_header_ver = get_unaligned_le32(fw->data + CSS_HEADER_OFFSET);
+	if (css_header_ver != BTINTEL_RSA_HEADER_VER &&
+	    css_header_ver != BTINTEL_HYBRID_HEADER_VER) {
+		bt_dev_err(hdev, "Invalid CSS Header version: 0x%8.8x", css_header_ver);
+		return -EINVAL;
+	}
+
+	/* Header bytes consumed by each download path */
+	if (css_header_ver == BTINTEL_HYBRID_HEADER_VER)
+		hdr_len = BTINTEL_CMD_BUFFER_OFFSET;
+	else if (hw_variant <= 0x14)
+		hdr_len = RSA_HEADER_LEN;
+	else
+		hdr_len = RSA_HEADER_LEN + ECDSA_HEADER_LEN;
+
+	if (fw->size <= hdr_len) {
+		bt_dev_err(hdev, "Firmware too small (%zu bytes, need > %zu)",
+			   fw->size, hdr_len);
+		return -EBADF;
+	}
 
 	/* Skip download if firmware has the same version */
 	if (btintel_firmware_version(hdev, ver->min_fw_build_nn,
@@ -1464,25 +1505,6 @@ static int btintel_download_fw_tlv(struct hci_dev *hdev,
 	 */
 	if (ver->img_type == BTINTEL_IMG_OP)
 		return -EINVAL;
-
-	/* iBT hardware variants 0x0b, 0x0c, 0x11, 0x12, 0x13, 0x14 support
-	 * only RSA secure boot engine. Hence, the corresponding sfi file will
-	 * have RSA header of 644 bytes followed by Command Buffer.
-	 *
-	 * iBT hardware variants 0x17, 0x18 onwards support both RSA and ECDSA
-	 * secure boot engine. As a result, the corresponding sfi file will
-	 * have RSA header of 644, ECDSA header of 320 bytes followed by
-	 * Command Buffer.
-	 *
-	 * CSS Header byte positions 0x08 to 0x0B represent the CSS Header
-	 * version: RSA(0x00010000) , ECDSA (0x00020000) , HYBRID (0x00069700)
-	 */
-	css_header_ver = get_unaligned_le32(fw->data + CSS_HEADER_OFFSET);
-	if (css_header_ver != BTINTEL_RSA_HEADER_VER &&
-	    css_header_ver != BTINTEL_HYBRID_HEADER_VER) {
-		bt_dev_err(hdev, "Invalid CSS Header version: 0x%8.8x", css_header_ver);
-		return -EINVAL;
-	}
 
 	if (hw_variant <= 0x14) {
 		if (sbe_type != 0x00) {
