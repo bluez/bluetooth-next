@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: GPL-2.0
 /* Bluetooth HCI driver model support. */
 
+#include <linux/container_of.h>
+#include <linux/errno.h>
 #include <linux/module.h>
+#include <linux/workqueue.h>
 
 #include <net/bluetooth/bluetooth.h>
 #include <net/bluetooth/hci_core.h>
@@ -92,16 +95,38 @@ void hci_conn_del_sysfs(struct hci_conn *conn)
 	device_unregister(&conn->dev);
 }
 
+static struct workqueue_struct *hci_release_wq;
+
+static void hci_release_dev_work(struct work_struct *work)
+{
+	struct hci_dev *hdev = container_of(work, struct hci_dev, release_work);
+
+	hci_release_dev(hdev);
+	module_put(THIS_MODULE);
+}
+
+void hci_flush_release_wq(void)
+{
+	flush_workqueue(hci_release_wq);
+}
+
 static void bt_host_release(struct device *dev)
 {
 	struct hci_dev *hdev = to_hci_dev(dev);
 
 	if (hci_dev_test_flag(hdev, HCI_UNREGISTER)) {
-		hci_release_dev(hdev);
-	} else {
-		cleanup_srcu_struct(&hdev->srcu);
-		kfree(hdev);
+		/* Defer hci_release_dev() because put_device() on a lingering
+		 * hci_dev may be invoked under socket/channel/connection/rtnl
+		 * locks that sit below hdev->workqueue and hdev->lock in the
+		 * lock hierarchy. Keep the module reference until the worker
+		 * completes; bt_sysfs_cleanup() drains hci_release_wq on exit.
+		 */
+		queue_work(hci_release_wq, &hdev->release_work);
+		return;
 	}
+
+	cleanup_srcu_struct(&hdev->srcu);
+	kfree(hdev);
 	module_put(THIS_MODULE);
 }
 
@@ -136,16 +161,30 @@ void hci_init_sysfs(struct hci_dev *hdev)
 	dev->type = &bt_host;
 	dev->class = &bt_class;
 
+	INIT_WORK(&hdev->release_work, hci_release_dev_work);
 	__module_get(THIS_MODULE);
 	device_initialize(dev);
 }
 
 int __init bt_sysfs_init(void)
 {
-	return class_register(&bt_class);
+	int err;
+
+	hci_release_wq = alloc_workqueue("hci_release", WQ_UNBOUND, 0);
+	if (!hci_release_wq)
+		return -ENOMEM;
+
+	err = class_register(&bt_class);
+	if (err) {
+		destroy_workqueue(hci_release_wq);
+		return err;
+	}
+
+	return 0;
 }
 
 void bt_sysfs_cleanup(void)
 {
+	destroy_workqueue(hci_release_wq);
 	class_unregister(&bt_class);
 }

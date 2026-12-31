@@ -357,7 +357,7 @@ struct hci_dev {
 
 	struct ida	unset_handle_ida;
 
-	const char	*name;
+	char		name[16];
 	unsigned long	flags;
 	__u16		id;
 	__u8		bus;
@@ -513,6 +513,7 @@ struct hci_dev {
 	struct delayed_work	power_off;
 	struct work_struct	error_reset;
 	struct work_struct	cmd_sync_work;
+	struct work_struct	release_work;
 	struct list_head	cmd_sync_work_list;
 	struct mutex		cmd_sync_work_lock;
 	struct mutex		unregister_lock;
@@ -2039,6 +2040,7 @@ int hci_get_adv_monitor_offload_ext(struct hci_dev *hdev);
 void hci_event_packet(struct hci_dev *hdev, struct sk_buff *skb);
 
 void hci_init_sysfs(struct hci_dev *hdev);
+void hci_flush_release_wq(void);
 void hci_conn_init_sysfs(struct hci_conn *conn);
 void hci_conn_add_sysfs(struct hci_conn *conn);
 void hci_conn_del_sysfs(struct hci_conn *conn);
