@@ -46,7 +46,14 @@ enum {
 	INTEL_TLV_FIPS_STS = 0x3b,
 	INTEL_TLV_UNLOCK_POLICY = 0x3c,
 	INTEL_TLV_PLATFORM_ID = 0x3d,
+	INTEL_TLV_FSEQ_DOWNLOAD_REQUIRED = 0x3f,
+	INTEL_TLV_FSEQ_PLATFORM_ID = 0x40,
 	INTEL_TLV_FW_ID = 0x50
+};
+
+enum btintel_fseq_exec_result {
+	BTINTEL_FSEQ_EXECUTED_SUCCESS = 0x00,
+	BTINTEL_FSEQ_EXECUTED_FAILURE = 0x01,
 };
 
 struct intel_tlv {
@@ -120,6 +127,8 @@ struct intel_version_tlv {
 	bdaddr_t otp_bd_addr;
 	u8	unlock_policy;
 	u8	platform_id[6];
+	u8	fseq_download_required;
+	u8	fseq_platform_id;
 	u8	crc_sts, sec_sts, patch_sts;
 };
 
@@ -268,6 +277,7 @@ enum {
 	INTEL_WAIT_FOR_D0,
 	INTEL_UNLOCKER_LOADED,
 	INTEL_TOP_RESET,
+	INTEL_FSEQ_EXECUTING,
 
 	__INTEL_NUM_FLAGS,
 };
@@ -279,6 +289,8 @@ struct btintel_data {
 	u8	guid_lock_status;
 	u32 boot_addr;	/* PCIe only; 0 if the firmware has no BOOT_ADDR */
 	bool	unlocker;
+	u8	fseq_exec_result;
+	u32	fseq_version;
 };
 
 #define btintel_set_flag(hdev, nr)					\
