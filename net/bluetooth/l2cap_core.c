@@ -5035,6 +5035,17 @@ static inline int l2cap_disconnect_req(struct l2cap_conn *conn,
 
 	lockdep_assert_held(&chan->conn->lock);
 
+	/* The peer can't know the CID of a channel whose Enhanced Credit
+	 * Based connection response hasn't been sent yet, and deleting it
+	 * here would leave the response for the rest of its request unsent.
+	 */
+	if (l2cap_chan_ecred_rsp_pending(chan)) {
+		l2cap_chan_unlock(chan);
+		l2cap_chan_put(chan);
+		cmd_reject_invalid_cid(conn, cmd->ident, dcid, scid);
+		return 0;
+	}
+
 	rsp.dcid = cpu_to_le16(chan->scid);
 	rsp.scid = cpu_to_le16(chan->dcid);
 	l2cap_send_cmd(conn, cmd->ident, L2CAP_DISCONN_RSP, sizeof(rsp), &rsp);
