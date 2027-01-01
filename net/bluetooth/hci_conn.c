@@ -417,7 +417,8 @@ unlock:
 	return -EINVAL;
 }
 
-static bool hci_setup_sync_conn(struct hci_conn *conn, __u16 handle)
+static bool hci_setup_sync_conn(struct hci_conn *conn, __u16 handle,
+				bool direct)
 {
 	struct hci_dev *hdev = conn->hdev;
 	struct hci_cp_setup_sync_conn cp;
@@ -428,7 +429,8 @@ static bool hci_setup_sync_conn(struct hci_conn *conn, __u16 handle)
 	conn->state = BT_CONNECT;
 	conn->out = true;
 
-	conn->attempt++;
+	if (!direct)
+		conn->attempt++;
 
 	cp.handle   = cpu_to_le16(handle);
 
@@ -438,6 +440,10 @@ static bool hci_setup_sync_conn(struct hci_conn *conn, __u16 handle)
 
 	switch (conn->setting & SCO_AIRMODE_MASK) {
 	case SCO_AIRMODE_TRANSP:
+		if (direct) {
+			param = &esco_param_msbc[0];
+			break;
+		}
 		if (!find_next_esco_param(conn, esco_param_msbc,
 					  ARRAY_SIZE(esco_param_msbc)))
 			return false;
@@ -461,7 +467,7 @@ static bool hci_setup_sync_conn(struct hci_conn *conn, __u16 handle)
 
 	cp.retrans_effort = param->retrans_effort;
 	cp.pkt_type = __cpu_to_le16(param->pkt_type);
-	cp.max_latency = __cpu_to_le16(param->max_latency);
+	cp.max_latency = cpu_to_le16(direct ? 12 : param->max_latency);
 
 	if (hci_send_cmd(hdev, HCI_OP_SETUP_SYNC_CONN, sizeof(cp), &cp) < 0)
 		return false;
@@ -483,7 +489,32 @@ bool hci_setup_sync(struct hci_conn *conn, __u16 handle)
 	int result;
 	struct conn_handle_t *conn_handle;
 
+	/* Consume the hint once without advancing the normal T2/T1 index. */
+	if (conn->sco_t2_12ms) {
+		conn->sco_t2_12ms = false;
+		if (conn->parent && (conn->hdev->commands[16] & 0x08) &&
+		    lmp_esco_2m_capable(conn->hdev) &&
+		    lmp_esco_2m_capable(conn->parent) &&
+		    hci_setup_sync_conn(conn, handle, true))
+			return true;
+	}
+
 	if (enhanced_sync_conn_capable(conn->hdev)) {
+		unsigned int count;
+
+		/* Queuing work tells the caller to wait for another HCI
+		 * completion. There won't be one if the table is exhausted.
+		 */
+		if (conn->codec.id != BT_CODEC_CVSD)
+			count = ARRAY_SIZE(esco_param_msbc);
+		else if (conn->parent && lmp_esco_capable(conn->parent))
+			count = ARRAY_SIZE(esco_param_cvsd);
+		else
+			count = ARRAY_SIZE(sco_param_cvsd);
+
+		if (conn->attempt >= count)
+			return false;
+
 		conn_handle = kzalloc_obj(*conn_handle);
 
 		if (!conn_handle)
@@ -502,7 +533,7 @@ bool hci_setup_sync(struct hci_conn *conn, __u16 handle)
 		return result == 0;
 	}
 
-	return hci_setup_sync_conn(conn, handle);
+	return hci_setup_sync_conn(conn, handle, false);
 }
 
 struct le_conn_update_data {
@@ -1940,7 +1971,7 @@ static struct hci_link *hci_conn_link(struct hci_conn *parent,
 
 struct hci_conn *hci_connect_sco(struct hci_dev *hdev, int type, bdaddr_t *dst,
 				 __u16 setting, struct bt_codec *codec,
-				 u16 timeout)
+				 bool t2_12ms, u16 timeout)
 {
 	struct hci_conn *acl;
 	struct hci_conn *sco;
@@ -1952,6 +1983,10 @@ struct hci_conn *hci_connect_sco(struct hci_dev *hdev, int type, bdaddr_t *dst,
 		return acl;
 
 	sco = hci_conn_hash_lookup_ba(hdev, type, dst);
+	if (sco && (t2_12ms || sco->sco_t2_12ms)) {
+		hci_conn_drop(acl);
+		return ERR_PTR(-EBUSY);
+	}
 	if (!sco) {
 		sco = hci_conn_add_unset(hdev, type, dst, 0, HCI_ROLE_MASTER);
 		if (IS_ERR(sco)) {
@@ -1969,6 +2004,7 @@ struct hci_conn *hci_connect_sco(struct hci_dev *hdev, int type, bdaddr_t *dst,
 
 	sco->setting = setting;
 	sco->codec = *codec;
+	sco->sco_t2_12ms = t2_12ms;
 
 	if (acl->state == BT_CONNECTED &&
 	    (sco->state == BT_OPEN || sco->state == BT_CLOSED)) {

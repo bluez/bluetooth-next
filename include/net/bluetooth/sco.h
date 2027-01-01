@@ -43,4 +43,9 @@ struct sco_conninfo {
 	__u8  dev_class[3];
 };
 
+/* Outgoing setup preference (__u32), set before connect(). */
+#define SCO_SETUP_PREFERENCE	0x03
+#define SCO_SETUP_DEFAULT	0
+#define SCO_SETUP_T2_12MS	1
+
 #endif /* __SCO_H */

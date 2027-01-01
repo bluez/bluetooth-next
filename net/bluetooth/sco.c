@@ -66,6 +66,7 @@ struct sco_pinfo {
 	__u32		flags;
 	__u16		setting;
 	struct bt_codec codec;
+	bool t2_12ms;
 	struct sco_conn	*conn;
 	struct delayed_work	timeout_work;
 };
@@ -329,6 +330,7 @@ static int sco_connect(struct sock *sk)
 	bdaddr_t src, dst;
 	struct bt_codec codec;
 	__u16 setting;
+	bool t2_12ms;
 	int err, type;
 
 	lock_sock(sk);
@@ -336,6 +338,7 @@ static int sco_connect(struct sock *sk)
 	bacpy(&dst, &sco_pi(sk)->dst);
 	setting = sco_pi(sk)->setting;
 	codec = sco_pi(sk)->codec;
+	t2_12ms = sco_pi(sk)->t2_12ms;
 	release_sock(sk);
 
 	BT_DBG("%pMR -> %pMR", &src, &dst);
@@ -360,8 +363,14 @@ static int sco_connect(struct sock *sk)
 		break;
 	}
 
+	if (t2_12ms && (type != ESCO_LINK || codec.data_path ||
+			setting != BT_VOICE_TRANSPARENT_16BIT)) {
+		err = -EOPNOTSUPP;
+		goto unlock;
+	}
+
 	hcon = hci_connect_sco(hdev, type, &dst,
-			       setting, &codec,
+			       setting, &codec, t2_12ms,
 			       READ_ONCE(sk->sk_sndtimeo));
 	if (IS_ERR(hcon)) {
 		err = PTR_ERR(hcon);
@@ -1020,6 +1029,26 @@ static int sco_sock_setsockopt(struct socket *sock, int level, int optname,
 		assign_bit(BT_SK_DEFER_SETUP, &bt_sk(sk)->flags, opt);
 		break;
 
+	case SCO_SETUP_PREFERENCE:
+		if (level != SOL_SCO) {
+			err = -ENOPROTOOPT;
+			break;
+		}
+		if (optlen != sizeof(opt) ||
+		    (sk->sk_state != BT_OPEN && sk->sk_state != BT_BOUND)) {
+			err = -EINVAL;
+			break;
+		}
+		err = copy_safe_from_sockptr(&opt, sizeof(opt), optval, optlen);
+		if (err)
+			break;
+		if (opt > SCO_SETUP_T2_12MS) {
+			err = -EINVAL;
+			break;
+		}
+		sco_pi(sk)->t2_12ms = opt;
+		break;
+
 	case BT_VOICE:
 		if (sk->sk_state != BT_OPEN && sk->sk_state != BT_BOUND &&
 		    sk->sk_state != BT_CONNECT2) {
@@ -1128,6 +1157,7 @@ static int sco_sock_getsockopt_old(struct socket *sock, int optname,
 	struct sock *sk = sock->sk;
 	struct sco_options opts;
 	struct sco_conninfo cinfo;
+	u32 pref;
 	int err = 0;
 	size_t len;
 
@@ -1138,6 +1168,13 @@ static int sco_sock_getsockopt_old(struct socket *sock, int optname,
 	lock_sock(sk);
 
 	switch (optname) {
+	case SCO_SETUP_PREFERENCE:
+		pref = sco_pi(sk)->t2_12ms;
+		len = min(len, sizeof(pref));
+		if (copy_to_iter(&pref, len, &opt->iter_out) != len)
+			err = -EFAULT;
+		break;
+
 	case SCO_OPTIONS:
 		if (sk->sk_state != BT_CONNECTED &&
 		    !(sk->sk_state == BT_CONNECT2 &&
