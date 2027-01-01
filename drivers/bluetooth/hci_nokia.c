@@ -116,6 +116,9 @@ struct hci_nokia_neg_evt {
 #define SETUP_BAUD_RATE		921600
 #define INIT_BAUD_RATE		120000
 
+/* At MAX_BAUD_RATE a full tty buffer (4 KiB) is sent in about 11 ms */
+#define NOKIA_TX_TIMEOUT	msecs_to_jiffies(500)
+
 struct nokia_bt_dev {
 	struct hci_uart hu;
 	struct serdev_device *serdev;
@@ -516,7 +519,14 @@ static int nokia_close(struct hci_uart *hu)
 	gpiod_set_value(btdev->reset, 1);
 	gpiod_set_value(btdev->wakeup_bt, 0);
 
-	pm_runtime_disable(&btdev->serdev->dev);
+	if (btdev->tx_enabled) {
+		btdev->tx_enabled = false;
+		pm_runtime_put_noidle(dev);
+	}
+	pm_runtime_disable(dev);
+
+	/* With flow control on, closing the port waits up to 30 seconds */
+	nokia_flow_control(btdev->serdev, false);
 
 	return 0;
 }
@@ -669,7 +679,15 @@ static struct sk_buff *nokia_dequeue(struct hci_uart *hu)
 		pm_runtime_get_sync(dev);
 		gpiod_set_value_cansleep(btdev->wakeup_bt, 1);
 	} else {
-		serdev_device_wait_until_sent(btdev->serdev, 0);
+		unsigned long timeout = jiffies + NOKIA_TX_TIMEOUT;
+
+		/* Close, reset and unbind wait for this work, so set a limit */
+		serdev_device_wait_until_sent(btdev->serdev, NOKIA_TX_TIMEOUT);
+
+		/* Data may be left: turning flow control off would lose it */
+		if (time_after_eq(jiffies, timeout))
+			return NULL;
+
 		gpiod_set_value_cansleep(btdev->wakeup_bt, 0);
 		pm_runtime_put(dev);
 	}
