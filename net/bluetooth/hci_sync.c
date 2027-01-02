@@ -925,6 +925,7 @@ EXPORT_SYMBOL(hci_cmd_sync_dequeue);
 int hci_update_eir_sync(struct hci_dev *hdev)
 {
 	struct hci_cp_write_eir cp;
+	int err;
 
 	bt_dev_dbg(hdev, "");
 
@@ -944,17 +945,19 @@ int hci_update_eir_sync(struct hci_dev *hdev)
 
 	hci_dev_lock(hdev);
 	eir_create(hdev, cp.data);
-
-	if (memcmp(cp.data, hdev->eir, sizeof(cp.data)) == 0) {
-		hci_dev_unlock(hdev);
-		return 0;
-	}
-
-	memcpy(hdev->eir, cp.data, sizeof(cp.data));
 	hci_dev_unlock(hdev);
 
-	return __hci_cmd_sync_status(hdev, HCI_OP_WRITE_EIR, sizeof(cp), &cp,
-				     HCI_CMD_TIMEOUT);
+	if (memcmp(cp.data, hdev->eir, sizeof(cp.data)) == 0)
+		return 0;
+
+	err = __hci_cmd_sync_status(hdev, HCI_OP_WRITE_EIR, sizeof(cp), &cp,
+				    HCI_CMD_TIMEOUT);
+	if (err)
+		return err;
+
+	memcpy(hdev->eir, cp.data, sizeof(cp.data));
+
+	return 0;
 }
 
 static u8 get_service_classes(struct hci_dev *hdev)
