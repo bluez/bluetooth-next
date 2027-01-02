@@ -36,6 +36,7 @@ enum bcm4377_chip {
 
 #define BCM4377_TIMEOUT msecs_to_jiffies(1000)
 #define BCM4377_BOOT_TIMEOUT msecs_to_jiffies(5000)
+#define BCM4377_SLEEP_TIMEOUT msecs_to_jiffies(200)
 
 /*
  * These devices only support DMA transactions inside a 32bit window
@@ -57,6 +58,9 @@ enum bcm4377_chip {
 #define BCM4377_PCIECFG_BAR2_WINDOW_DEFAULT	   0x19000000
 
 #define BCM4377_PCIECFG_SUBSYSTEM_CTRL 0x88
+
+#define BCM4377_SLEEP_STATUS_ACTIVE	0
+#define BCM4377_SLEEP_STATUS_QUIESCED	0x3
 
 #define BCM4377_BAR0_FW_DOORBELL 0x140
 #define BCM4377_BAR0_RTI_CONTROL 0x144
@@ -301,7 +305,7 @@ static_assert(sizeof(struct bcm4377_destroy_transfer_ring_msg) ==
  * size: Size of this structure, must be 0x68.
  * enabled_caps: Enabled capabilities. Unknown bitfield but should be 2.
  * peripheral_info_addr: DMA address for a 0x20 buffer to which the device will
- *                       write unknown contents
+ *                       write mostly unknown contents
  * {completion,xfer}_ring_{tails,heads}_addr: DMA pointers to ring heads/tails
  * n_completion_rings: Number of completion rings, the firmware only works if
  *                     this is set to BCM4377_N_COMPLETION_RINGS.
@@ -529,6 +533,18 @@ struct bcm4377_hw {
 			const struct firmware *fw);
 };
 
+/*
+ * Chip struct to which the device writes; most fields are unknown.
+ *
+ * sleep_status: doorbell that signals readiness after sleep command
+ */
+struct bcm4377_peripheral_info {
+	__le32 unk1[2];
+	__le32 sleep_status;
+	__le32 unk2[5];
+};
+static_assert(sizeof(struct bcm4377_peripheral_info) == 0x20);
+
 static const struct bcm4377_hw bcm4377_hw_variants[];
 static const struct dmi_system_id bcm4377_dmi_board_table[];
 
@@ -541,7 +557,9 @@ static const struct dmi_system_id bcm4377_dmi_board_table[];
  * bar1: iomem pointing to BAR2
  * bootstage: Current value of the bootstage
  * rti_status: Current "RTI" status value
+ * sleep_status: Status of the sleep doorbell
  * hw: Pointer to chip-specific struct bcm4377_hw
+ * peripheral_info: Pointer to DMA area to which the device writes
  * taurus_cal_blob: "Taurus" calibration blob used for some chips
  * taurus_cal_size: "Taurus" calibration blob size
  * taurus_beamforming_cal_blob: "Taurus" beamforming calibration blob used for
@@ -550,7 +568,8 @@ static const struct dmi_system_id bcm4377_dmi_board_table[];
  * stepping: Chip stepping read from OTP; used for firmware selection
  * vendor: Antenna vendor read from OTP; used for firmware selection
  * board_type: Board type from FDT or DMI match; used for firmware selection
- * event: Event for changed bootstage or rti_status; used for booting firmware
+ * event: Event for changed bootstage, rti_status or sleep_status; used for
+ *        booting firmware and sleep state machines.
  * ctx: "Converged IPC" context
  * ctx_dma: "Converged IPC" context DMA address
  * ring_state: Shared memory buffer containing ring head and tail indexes
@@ -571,8 +590,11 @@ struct bcm4377_data {
 
 	u32 bootstage;
 	u32 rti_status;
+	u32 sleep_status;
 
 	const struct bcm4377_hw *hw;
+
+	struct bcm4377_peripheral_info *peripheral_info;
 
 	const void *taurus_cal_blob;
 	int taurus_cal_size;
@@ -838,19 +860,22 @@ static void bcm4377_poll_completion_ring(struct bcm4377_data *bcm4377,
 static irqreturn_t bcm4377_irq(int irq, void *data)
 {
 	struct bcm4377_data *bcm4377 = data;
-	u32 bootstage, rti_status;
+	u32 bootstage, rti_status, sleep_status;
 
 	bootstage = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_BOOTSTAGE);
 	rti_status = ioread32(bcm4377->bar2 + bcm4377->hw->bar2_offset + BCM4377_BAR2_RTI_STATUS);
+	sleep_status = le32_to_cpu(READ_ONCE(bcm4377->peripheral_info->sleep_status));
 
 	if (bootstage != bcm4377->bootstage ||
-	    rti_status != bcm4377->rti_status) {
+	    rti_status != bcm4377->rti_status ||
+	    sleep_status != bcm4377->sleep_status) {
 		dev_dbg(&bcm4377->pdev->dev,
-			"bootstage = %d -> %d, rti state = %d -> %d\n",
+			"bootstage = %d -> %d, rti state = %d -> %d, sleep = %d -> %d\n",
 			bcm4377->bootstage, bootstage, bcm4377->rti_status,
-			rti_status);
+			rti_status, bcm4377->sleep_status, sleep_status);
 		bcm4377->bootstage = bootstage;
 		bcm4377->rti_status = rti_status;
+		bcm4377->sleep_status = sleep_status;
 		complete(&bcm4377->event);
 	}
 
@@ -1621,13 +1646,10 @@ static int bcm4377_init_context(struct bcm4377_data *bcm4377)
 	bcm4377->ctx->size = cpu_to_le16(sizeof(*bcm4377->ctx));
 	bcm4377->ctx->enabled_caps = cpu_to_le32(2);
 
-	/*
-	 * The BT device will write 0x20 bytes of data to this buffer but
-	 * the exact contents are unknown. It only needs to exist for BT
-	 * to work such that we can just allocate and then ignore it.
-	 */
-	if (!dmam_alloc_coherent(&bcm4377->pdev->dev, 0x20,
-				 &peripheral_info_dma, GFP_KERNEL))
+	bcm4377->peripheral_info =
+		dmam_alloc_coherent(dev, sizeof(*bcm4377->peripheral_info),
+				    &peripheral_info_dma, GFP_KERNEL);
+	if (!bcm4377->peripheral_info)
 		return -ENOMEM;
 	bcm4377->ctx->peripheral_info_addr = cpu_to_le64(peripheral_info_dma);
 
@@ -2429,6 +2451,16 @@ static int bcm4377_suspend(struct device *dev)
 	iowrite32(BCM4377_BAR0_SLEEP_CONTROL_QUIESCE,
 		  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
 
+	if (!wait_for_completion_timeout(&bcm4377->event,
+					  BCM4377_SLEEP_TIMEOUT))
+		dev_warn(dev,
+			 "timed out waiting for QUIESCE ack, status = %d\n",
+			 le32_to_cpu(READ_ONCE(
+				 bcm4377->peripheral_info->sleep_status)));
+
+	if (bcm4377->sleep_status != BCM4377_SLEEP_STATUS_QUIESCED)
+		dev_err(dev, "device not ready, suspend might have failed\n");
+
 	return 0;
 }
 
@@ -2439,6 +2471,16 @@ static int bcm4377_resume(struct device *dev)
 
 	iowrite32(BCM4377_BAR0_SLEEP_CONTROL_UNQUIESCE,
 		  bcm4377->bar0 + BCM4377_BAR0_SLEEP_CONTROL);
+
+	if (!wait_for_completion_timeout(&bcm4377->event,
+					 BCM4377_SLEEP_TIMEOUT))
+		dev_warn(dev,
+			 "timed out waiting for UNQUIESCE ack, status = %d\n",
+			 le32_to_cpu(READ_ONCE(
+				 bcm4377->peripheral_info->sleep_status)));
+
+	if (bcm4377->sleep_status != BCM4377_SLEEP_STATUS_ACTIVE)
+		dev_err(dev, "device not ready, resume might have failed\n");
 
 	return hci_resume_dev(bcm4377->hdev);
 }
