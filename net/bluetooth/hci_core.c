@@ -3696,14 +3696,15 @@ static void hci_link_tx_to(struct hci_dev *hdev, __u8 type)
 	struct hci_conn_hash *h = &hdev->conn_hash;
 	struct hci_conn *c;
 
-	bt_dev_err(hdev, "link tx timeout");
-
 	hci_dev_lock(hdev);
 
-	/* Kill stalled connections */
+	/* Kill stalled connections. There may be none, as the buffers can also
+	 * be in use by another link type sharing them.
+	 */
 	list_for_each_entry(c, &h->list, list) {
 		if (c->type == type && c->sent) {
-			bt_dev_err(hdev, "killing stalled connection %pMR",
+			bt_dev_err(hdev,
+				   "link tx timeout, killing stalled connection %pMR",
 				   &c->dst);
 			hci_disconnect(c, HCI_ERROR_REMOTE_USER_TERM);
 		}
